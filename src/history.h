@@ -77,6 +77,50 @@ struct StatsEntry {
     }
 };
 
+// DualStatsEntry works same as StatsEntry but allows "overdrive" mode, in
+// which allows the value to go above the first ceiling.
+template<typename T, int D1, int D2>
+struct DualStatsEntry {
+    static_assert(std::is_integral_v<T> && std::is_signed_v<T>, "Not a signed integer type");
+    static_assert(0 < D1 && D1 < D2 && D2 <= std::numeric_limits<T>::max()
+                    && D2 <= std::numeric_limits<int>::max() / D2,
+                  "Invalid ceilings");
+
+   private:
+    T entry;
+
+    template<int Limit>
+    void update(int bonus) {
+        const T val = entry;
+
+        if constexpr (Limit == D1)
+        {
+            const int magnitude = std::abs(val);
+            if (magnitude >= D1 && std::abs(i64(val) + bonus) > magnitude)
+                return;
+        }
+
+        const int clampedBonus = std::clamp(bonus, -Limit, Limit);
+        entry                  = val + clampedBonus - val * std::abs(clampedBonus) / Limit;
+
+        assert(std::abs(entry) <= D2);
+    }
+
+    struct Overdrive {
+        DualStatsEntry& entry;
+        void operator<<(int bonus) { entry.update<D2>(bonus); }
+    };
+
+   public:
+    void operator=(const T& v) { entry = v; }
+
+    operator T() const { return entry; }
+
+    void operator<<(int bonus) { update<D1>(bonus); }
+
+    Overdrive overdrive() & { return {*this}; }
+};
+
 enum StatsType {
     NoCaptures,
     Captures
@@ -87,6 +131,9 @@ using Stats = MultiArray<StatsEntry<T, D>, Sizes...>;
 
 template<typename T, int D, usize... Sizes>
 using AtomicStats = MultiArray<StatsEntry<T, D, true>, Sizes...>;
+
+template<typename T, int D1, int D2, usize... Sizes>
+using DualStats = MultiArray<DualStatsEntry<T, D1, D2>, Sizes...>;
 
 // DynStats is a dynamically sized array of Stats, used for thread-shared histories
 // which should scale with the total number of threads. The SizeMultiplier gives
@@ -124,7 +171,7 @@ struct DynStats {
 // during the current search, and is used for reduction and move ordering decisions.
 // It uses 2 tables (one for each color) indexed by the move's from and to squares,
 // see https://www.chessprogramming.org/Butterfly_Boards
-using ButterflyHistory = Stats<i16, 7183, COLOR_NB, UINT_16_HISTORY_SIZE>;
+using ButterflyHistory = DualStats<i16, 7183, 9216, COLOR_NB, UINT_16_HISTORY_SIZE>;
 
 // LowPlyHistory is addressed by ply and move's from and to squares, used
 // to improve move ordering near the root
