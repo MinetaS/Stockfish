@@ -1668,10 +1668,21 @@ moves_loop:  // When in check, search starts here
     if (!ss->inCheck && !(bestMove && pos.capture(bestMove))
         && (bestValue > ss->staticEval) == bool(bestMove))
     {
+        bool doUpdate = true;
         auto bonus =
           std::clamp(int(bestValue - ss->staticEval) * depth * (bestMove ? 12 : 19) / 128,
                      -CORRECTION_HISTORY_LIMIT / 4, CORRECTION_HISTORY_LIMIT / 4);
-        update_correction_history(pos, ss, *this, 1057 * bonus / 1024);
+
+        if constexpr (rootNode)
+        {
+            const Value currentEval =
+              to_corrected_static_eval(unadjustedStaticEval, correction_value(*this, pos, ss));
+            doUpdate = (bonus > 0 && currentEval < bestValue)
+                       || (bonus < 0 && currentEval > bestValue);
+        }
+
+        if (doUpdate)
+            update_correction_history(pos, ss, *this, 1057 * bonus / 1024);
     }
 
     // The search is now complete
