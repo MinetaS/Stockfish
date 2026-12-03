@@ -1673,7 +1673,7 @@ moves_loop:  // When in check, search starts here
           std::clamp(int(bestValue - ss->staticEval) * depth * (bestMove ? 12 : 19) / 128,
                      -CORRECTION_HISTORY_LIMIT / 4, CORRECTION_HISTORY_LIMIT / 4);
 
-        if constexpr (rootNode)
+        if (!excludedMove)
         {
             const Value currentEval =
               to_corrected_static_eval(unadjustedStaticEval, correction_value(*this, pos, ss));
