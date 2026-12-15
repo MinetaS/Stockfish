@@ -21,11 +21,9 @@
 #ifndef NNUE_COMMON_H_INCLUDED
 #define NNUE_COMMON_H_INCLUDED
 
-#include <algorithm>
 #include <cassert>
-#include <cstdint>
 #include <cstring>
-#include <iostream>
+#include <istream>
 #include <type_traits>
 
 #include "../misc.h"
@@ -60,6 +58,47 @@ using BiasType         = i16;
 using ThreatWeightType = i8;
 using WeightType       = i8;
 using IndexType        = u32;
+
+struct FeatureChanges {
+    // Store row pointers in one stream.
+    // Removals grow towards smaller indices and additions towards larger ones.
+    // At most 96 dirty threats, 2 changed pawns with up to 15 partners each,
+    // and 2 piece-square rows can have the same sign.
+    static constexpr int Center = 96 + 2 * 15 + 2;
+
+    const i8* rows[2 * Center + 1];
+    int       first = Center;
+    int       last  = Center;
+
+    void push(const i8* row, bool add, bool active = true) {
+        if (add)
+        {
+            assert(last < Center * 2);
+            rows[last] = row;
+            last += active;
+        }
+        else
+        {
+            assert(first > 0);
+            rows[first - 1] = row;
+            first -= active;
+        }
+    }
+
+    const i8** make_space(int count, bool add) {
+        if (add)
+        {
+            assert(last + count <= Center * 2);
+            last += count;
+            return rows + last - count;
+        }
+        assert(first >= count);
+        first -= count;
+        return rows + first;
+    }
+
+    void finish();
+};
 
 // Version of the evaluation file
 constexpr u32 Version = 0x6A448AFAu;

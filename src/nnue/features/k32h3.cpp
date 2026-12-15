@@ -104,17 +104,26 @@ IndexType K32H3::make_index(Color perspective, Square s, Piece pc, Square ksq) {
 
 // Get a list of indices for recently changed features
 
-void K32H3::append_changed_indices(
-  Color perspective, Square ksq, const DiffType& diff, IndexList& removed, IndexList& added) {
-    removed.push_back(make_index(perspective, diff.from, diff.pc, ksq));
+void K32H3::append_changed_indices(Color           perspective,
+                                   Square          ksq,
+                                   const DiffType& diff,
+                                   FeatureChanges& changes,
+                                   const i8*       base,
+                                   IndexType       stride) {
+    auto row = [&](Square s, Piece pc) {
+        return base + usize(make_index(perspective, s, pc, ksq)) * stride;
+    };
+
+    changes.push(row(diff.from, diff.pc), false);
+
     if (diff.to != SQ_NONE)
-        added.push_back(make_index(perspective, diff.to, diff.pc, ksq));
+        changes.push(row(diff.to, diff.pc), true);
 
     if (diff.remove_sq != SQ_NONE)
-        removed.push_back(make_index(perspective, diff.remove_sq, diff.remove_pc, ksq));
+        changes.push(row(diff.remove_sq, diff.remove_pc), false);
 
     if (diff.add_sq != SQ_NONE)
-        added.push_back(make_index(perspective, diff.add_sq, diff.add_pc, ksq));
+        changes.push(row(diff.add_sq, diff.add_pc), true);
 }
 
 int K32H3::block(const Position& pos, Color perspective) {

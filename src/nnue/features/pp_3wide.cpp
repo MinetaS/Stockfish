@@ -20,7 +20,7 @@
 
 #include <algorithm>
 #include <cassert>
-#include <cstdint>
+#include <type_traits>
 
 #include "../../bitboard.h"
 #include "../../misc.h"
@@ -30,6 +30,15 @@
 
 namespace Stockfish::Eval::NNUE::Features {
 
+#ifdef USE_AVX512ICL
+static inline __m256i pp_idx_epi16(__m256i a, __m256i b) {
+    const __m256i hi   = _mm256_max_epu16(a, b);
+    const __m256i lo   = _mm256_min_epu16(a, b);
+    const __m256i prod = _mm256_mullo_epi16(hi, _mm256_sub_epi16(hi, _mm256_set1_epi16(1)));
+    return _mm256_add_epi16(_mm256_add_epi16(_mm256_srli_epi16(prod, 1), lo),
+                            _mm256_set1_epi16(i16(PP_3Wide::IndexBase)));
+}
+#else
 static constexpr IndexType make_pawn_id(Color color, Square square) {
     assert(square >= SQ_A2 && square <= SQ_H7);
     return 48 * int(color) + square - SQ_A2;
@@ -40,26 +49,18 @@ static constexpr IndexType pp_idx(IndexType a, IndexType b) {
     const IndexType lo = std::min(a, b);
     return hi * (hi - 1) / 2 + lo + PP_3Wide::IndexBase;
 }
-
-#ifdef USE_AVX512ICL
-static inline __m256i pp_idx_epi16(__m256i a, __m256i b) {
-    const __m256i hi   = _mm256_max_epu16(a, b);
-    const __m256i lo   = _mm256_min_epu16(a, b);
-    const __m256i prod = _mm256_mullo_epi16(hi, _mm256_sub_epi16(hi, _mm256_set1_epi16(1)));
-    return _mm256_add_epi16(_mm256_add_epi16(_mm256_srli_epi16(prod, 1), lo),
-                            _mm256_set1_epi16(i16(PP_3Wide::IndexBase)));
-}
 #endif
 
-template<usize N>
+template<usize N, typename List>
 static void append_indices_impl(Color perspective,
                                 const Square (&ksq)[N],
                                 Bitboard updated,
                                 Bitboard pawnsW,
                                 Bitboard pawnsB,
-                                PP_3Wide::IndexList* const (&out)[N],
-                                [[maybe_unused]] const ThreatWeightType* prefetchBase,
-                                [[maybe_unused]] IndexType               prefetchStride) {
+                                List* const (&out)[N],
+                                [[maybe_unused]] bool                    add,
+                                [[maybe_unused]] const ThreatWeightType* base,
+                                [[maybe_unused]] IndexType               stride) {
     static_assert(N == 1 || N == 2);
 
     if (!updated)
@@ -102,9 +103,24 @@ static void append_indices_impl(Color perspective,
             const __m256i feats = pp_idx_epi16(_mm256_set1_epi16(aId), pids);
             // Position::set material limits bound refresh lists to 232 entries:
             // 80 + 8 * (16 - P) + 2 * P + P * (P - 1) / 2, for P <= 16 pawns.
-            // Updates have at most 96 threats + 120 pairs. Both fit in 256 entries
-            // including the 15 extra lanes written by an unmasked store.
-            _mm256_storeu_epi16(out[i]->make_space(n), feats);
+            if constexpr (std::is_same_v<List, FeatureChanges>)
+            {
+                const auto offsets =
+                  _mm512_mullo_epi32(_mm512_cvtepu16_epi32(feats), _mm512_set1_epi32(stride));
+                static_assert(sizeof(const i8*) == sizeof(u64));
+                const auto basev = _mm512_set1_epi64(reinterpret_cast<uintptr_t>(base));
+                auto*      dst   = out[i]->make_space(n, add);
+                const auto lo    = _mm512_cvtepu32_epi64(_mm512_castsi512_si256(offsets));
+                _mm512_mask_storeu_epi64(dst, (1u << n) - 1, _mm512_add_epi64(basev, lo));
+                if (n > 8)
+                {
+                    const auto hi = _mm512_cvtepu32_epi64(_mm512_extracti64x4_epi64(offsets, 1));
+                    _mm512_mask_storeu_epi64(dst + 8, (1u << (n - 8)) - 1,
+                                             _mm512_add_epi64(basev, hi));
+                }
+            }
+            else
+                _mm256_storeu_epi16(out[i]->make_space(n), feats);
         }
 #else
         const Color aCol = (pawnsB & a) ? BLACK : WHITE;
@@ -118,11 +134,14 @@ static void append_indices_impl(Color perspective,
                 const IndexType bId   = make_pawn_id(Color(pairedColor ^ perspective ^ i),
                                                      Square(u8(to) ^ orientation[i]));
                 const IndexType index = pp_idx(aId[i], bId);
-                if (prefetchBase)
-                    prefetch<PrefetchRw::READ, PrefetchLoc::LOW>(
-                      reinterpret_cast<const void*>(reinterpret_cast<uintptr_t>(prefetchBase)
-                                                    + uintptr_t(index) * prefetchStride));
-                out[i]->push_back(index);
+                if constexpr (std::is_same_v<List, FeatureChanges>)
+                {
+                    const auto* row = base + usize(index) * stride;
+                    prefetch<PrefetchRw::READ, PrefetchLoc::LOW>(row);
+                    out[i]->push(row, add);
+                }
+                else
+                    out[i]->push_back(index);
             }
         };
 
@@ -138,10 +157,9 @@ template<usize N>
 static void append_changed_indices_impl(Color perspective,
                                         const Square (&ksq)[N],
                                         const PP_3Wide::DiffType& diff,
-                                        PP_3Wide::IndexList* const (&removed)[N],
-                                        PP_3Wide::IndexList* const (&added)[N],
-                                        const ThreatWeightType* prefetchBase,
-                                        IndexType               prefetchStride) {
+                                        FeatureChanges* const (&changes)[N],
+                                        const ThreatWeightType* base,
+                                        IndexType               stride) {
     const Bitboard whiteBefore = diff.before[WHITE];
     const Bitboard blackBefore = diff.before[BLACK];
     const Bitboard whiteAfter  = diff.after[WHITE];
@@ -152,42 +170,37 @@ static void append_changed_indices_impl(Color perspective,
 
     append_indices_impl<N>(perspective, ksq,
                            (whiteAfter & ~whiteBefore) | (blackAfter & ~blackBefore), whiteAfter,
-                           blackAfter, added, prefetchBase, prefetchStride);
+                           blackAfter, changes, true, base, stride);
     append_indices_impl<N>(perspective, ksq,
                            (whiteBefore & ~whiteAfter) | (blackBefore & ~blackAfter), whiteBefore,
-                           blackBefore, removed, prefetchBase, prefetchStride);
+                           blackBefore, changes, false, base, stride);
 }
 
 void PP_3Wide::append_active_indices(Color perspective, const Position& pos, IndexList& active) {
     const Bitboard white = pos.pieces(WHITE, PAWN);
     const Bitboard black = pos.pieces(BLACK, PAWN);
-    append_indices_impl<1>(perspective, {pos.square<KING>(perspective)}, white | black, white,
-                           black, {&active}, nullptr, 0);
+    append_indices_impl<1, IndexList>(perspective, {pos.square<KING>(perspective)}, white | black,
+                                      white, black, {&active}, true, nullptr, 0);
 }
 
 void PP_3Wide::append_changed_indices(Color                   perspective,
                                       Square                  ksq,
                                       const DiffType&         diff,
-                                      IndexList&              removed,
-                                      IndexList&              added,
-                                      const ThreatWeightType* prefetchBase,
-                                      IndexType               prefetchStride) {
-    append_changed_indices_impl<1>(perspective, {ksq}, diff, {&removed}, {&added}, prefetchBase,
-                                   prefetchStride);
+                                      FeatureChanges&         changes,
+                                      const ThreatWeightType* base,
+                                      IndexType               stride) {
+    append_changed_indices_impl<1>(perspective, {ksq}, diff, {&changes}, base, stride);
 }
 
 void PP_3Wide::append_changed_indices_both(Square                  white_ksq,
                                            Square                  black_ksq,
                                            const DiffType&         diff,
-                                           IndexList&              white_removed,
-                                           IndexList&              white_added,
-                                           IndexList&              black_removed,
-                                           IndexList&              black_added,
-                                           const ThreatWeightType* prefetchBase,
-                                           IndexType               prefetchStride) {
-    append_changed_indices_impl<2>(WHITE, {white_ksq, black_ksq}, diff,
-                                   {&white_removed, &black_removed}, {&white_added, &black_added},
-                                   prefetchBase, prefetchStride);
+                                           FeatureChanges&         white,
+                                           FeatureChanges&         black,
+                                           const ThreatWeightType* base,
+                                           IndexType               stride) {
+    append_changed_indices_impl<2>(WHITE, {white_ksq, black_ksq}, diff, {&white, &black}, base,
+                                   stride);
 }
 
 }  // namespace Stockfish::Eval::NNUE::Features

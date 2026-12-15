@@ -47,20 +47,17 @@ class PP_3Wide {
     static void append_changed_indices(Color                   perspective,
                                        Square                  ksq,
                                        const DiffType&         diff,
-                                       IndexList&              removed,
-                                       IndexList&              added,
-                                       const ThreatWeightType* prefetchBase   = nullptr,
-                                       IndexType               prefetchStride = 0);
+                                       FeatureChanges&         changes,
+                                       const ThreatWeightType* base,
+                                       IndexType               stride);
 
     static void append_changed_indices_both(Square                  white_ksq,
                                             Square                  black_ksq,
                                             const DiffType&         diff,
-                                            IndexList&              white_removed,
-                                            IndexList&              white_added,
-                                            IndexList&              black_removed,
-                                            IndexList&              black_added,
-                                            const ThreatWeightType* prefetchBase   = nullptr,
-                                            IndexType               prefetchStride = 0);
+                                            FeatureChanges&         white,
+                                            FeatureChanges&         black,
+                                            const ThreatWeightType* base,
+                                            IndexType               stride);
 };
 
 }  // namespace Stockfish::Eval::NNUE::Features

@@ -21,7 +21,6 @@
 #include "full_threats.h"
 
 #include <array>
-#include <cstdint>
 #include <initializer_list>
 
 #include "../../attacks.h"
@@ -174,10 +173,9 @@ void FullThreats::append_active_indices(Color perspective, const Position& pos, 
 void FullThreats::append_changed_indices(Color                   perspective,
                                          Square                  ksq,
                                          const DiffType&         diff,
-                                         IndexList&              removed,
-                                         IndexList&              added,
-                                         const ThreatWeightType* prefetchBase,
-                                         IndexType               prefetchStride) {
+                                         FeatureChanges&         changes,
+                                         const ThreatWeightType* base,
+                                         IndexType               stride) {
     const unsigned orient    = OrientTBL[ksq] ^ (56 * perspective);
     const unsigned pair_swap = 0x88 * perspective;
     const auto*    lut1_flat = &threat_luts.lut1[0][0];
@@ -192,26 +190,21 @@ void FullThreats::append_changed_indices(Color                   perspective,
 
         const IndexType index = lut1_flat[pair ^ pair_swap][from < to] + plut2[from][to];
 
-        if (prefetchBase)
-            prefetch<PrefetchRw::READ, PrefetchLoc::LOW>(reinterpret_cast<const void*>(
-              reinterpret_cast<uintptr_t>(prefetchBase) + uintptr_t(index) * prefetchStride));
+        const auto* row = base + usize(index) * stride;
 
-        if (raw >> 31)
-            added.push_back_if_lt(index, Dimensions);
-        else
-            removed.push_back_if_lt(index, Dimensions);
+        prefetch<PrefetchRw::READ, PrefetchLoc::LOW>(row);
+
+        changes.push(row, raw >> 31, index < Dimensions);
     }
 }
 
 void FullThreats::append_changed_indices_both(Square                  white_ksq,
                                               Square                  black_ksq,
                                               const DiffType&         diff,
-                                              IndexList&              white_removed,
-                                              IndexList&              white_added,
-                                              IndexList&              black_removed,
-                                              IndexList&              black_added,
-                                              const ThreatWeightType* prefetchBase,
-                                              IndexType               prefetchStride) {
+                                              FeatureChanges&         white,
+                                              FeatureChanges&         black,
+                                              const ThreatWeightType* base,
+                                              IndexType               stride) {
     const unsigned w_orient  = OrientTBL[white_ksq];
     const unsigned b_orient  = OrientTBL[black_ksq] ^ 56;
     const auto*    lut1_flat = &threat_luts.lut1[0][0];
@@ -232,24 +225,14 @@ void FullThreats::append_changed_indices_both(Square                  white_ksq,
         const unsigned  b_to        = to ^ b_orient;
         const IndexType black_index = lut1_flat[pair ^ 0x88][b_from < b_to] + plut2[b_from][b_to];
 
-        if (prefetchBase)
-        {
-            prefetch<PrefetchRw::READ, PrefetchLoc::LOW>(reinterpret_cast<const void*>(
-              reinterpret_cast<uintptr_t>(prefetchBase) + uintptr_t(white_index) * prefetchStride));
-            prefetch<PrefetchRw::READ, PrefetchLoc::LOW>(reinterpret_cast<const void*>(
-              reinterpret_cast<uintptr_t>(prefetchBase) + uintptr_t(black_index) * prefetchStride));
-        }
+        const auto* wRow = base + usize(white_index) * stride;
+        const auto* bRow = base + usize(black_index) * stride;
 
-        if (raw >> 31)
-        {
-            white_added.push_back_if_lt(white_index, Dimensions);
-            black_added.push_back_if_lt(black_index, Dimensions);
-        }
-        else
-        {
-            white_removed.push_back_if_lt(white_index, Dimensions);
-            black_removed.push_back_if_lt(black_index, Dimensions);
-        }
+        prefetch<PrefetchRw::READ, PrefetchLoc::LOW>(wRow);
+        prefetch<PrefetchRw::READ, PrefetchLoc::LOW>(bRow);
+
+        white.push(wRow, raw >> 31, white_index < Dimensions);
+        black.push(bRow, raw >> 31, black_index < Dimensions);
     }
 }
 
