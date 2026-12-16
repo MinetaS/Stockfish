@@ -38,7 +38,6 @@ namespace {
 
 struct alignas(64) RayPacket {
     u8  rays[16];  // b6: endpoint, b7: interior
-    u8  order[16];
     u16 moves[16];
 };
 
@@ -46,14 +45,12 @@ template<PieceType Pt>
 constexpr auto RayPackets = [] {
     constexpr std::array<Direction, 4> Directions =
       Pt == BISHOP ? std::array<Direction, 4>{NORTH_EAST, NORTH_WEST, SOUTH_EAST, SOUTH_WEST}
-                   : std::array<Direction, 4>{NORTH, SOUTH, EAST, WEST};
+                   : std::array<Direction, 4>{EAST, NORTH, WEST, SOUTH};
 
     std::array<RayPacket, SQUARE_NB + 1> table{};
 
     for (Square s = SQ_A1; s <= SQ_H8; ++s)
     {
-        const Bitboard squares = Attacks::attacks_bb(Pt, s);
-
         auto& row = table[s];
         int   n   = 0;
 
@@ -63,16 +60,13 @@ constexpr auto RayPackets = [] {
             for (Square to = s; Attacks::safe_destination(to, d);)
             {
                 to += d;
-                const int pos  = constexpr_popcount(squares & (square_bb(to) - 1));
-                row.rays[n]    = u8(to) | 0x80;
-                row.moves[pos] = Move(s, to).raw();
-                row.order[pos] = u8(n++);
+                row.rays[n]  = u8(to) | 0x80;
+                row.moves[n] = Move(s, to).raw();
+                ++n;
             }
             if (n != start)
                 row.rays[n - 1] ^= 0xc0;
         }
-        for (int j = n; j < 16; ++j)
-            row.order[j] = 0x80;
     }
 
     return table;
@@ -80,21 +74,19 @@ constexpr auto RayPackets = [] {
 
 Move* emit_sliders(
   Move* list, Bitboard occupied, Bitboard target, Bitboard bishops, Bitboard rooks) {
-    const __m512i a  = _mm512_load_si512(&RayPackets<BISHOP>[_tzcnt_u64(bishops)]);
-    const __m512i b  = _mm512_load_si512(&RayPackets<BISHOP>[_tzcnt_u64(bishops & (bishops - 1))]);
-    const __m512i c  = _mm512_load_si512(&RayPackets<ROOK>[_tzcnt_u64(rooks)]);
-    const __m512i d  = _mm512_load_si512(&RayPackets<ROOK>[_tzcnt_u64(rooks & (rooks - 1))]);
-    const __m512i ab = _mm512_shuffle_i64x2(a, b, 0x44);
-    const __m512i cd = _mm512_shuffle_i64x2(c, d, 0x44);
-    const __m512i rays  = _mm512_shuffle_i64x2(ab, cd, 0x88);
-    const __m512i order = _mm512_shuffle_i64x2(ab, cd, 0xdd);
+    const __m512i a    = _mm512_load_si512(&RayPackets<BISHOP>[_tzcnt_u64(bishops)]);
+    const __m512i b    = _mm512_load_si512(&RayPackets<BISHOP>[_tzcnt_u64(bishops & (bishops - 1))]);
+    const __m512i c    = _mm512_load_si512(&RayPackets<ROOK>[_tzcnt_u64(rooks)]);
+    const __m512i d    = _mm512_load_si512(&RayPackets<ROOK>[_tzcnt_u64(rooks & (rooks - 1))]);
+    const __m512i ab   = _mm512_shuffle_i64x2(a, b, 0x44);
+    const __m512i cd   = _mm512_shuffle_i64x2(c, d, 0x44);
+    const __m512i rays = _mm512_shuffle_i64x2(ab, cd, 0x88);
 
-    const auto low      = _mm512_movepi8_mask(rays);
-    const auto ends     = _mm512_movepi8_mask(_mm512_add_epi8(rays, rays));
-    const auto blocked  = _mm512_mask_bitshuffle_epi64_mask(low, _mm512_set1_epi64(occupied), rays);
-    const auto reach    = _kxor_mask64(_kxor_mask64(blocked, _kadd_mask64(blocked, low)), ends);
-    const auto take     = _mm512_mask_bitshuffle_epi64_mask(reach, _mm512_set1_epi64(target), rays);
-    const auto selected = _mm512_movepi8_mask(_mm512_shuffle_epi8(_mm512_movm_epi8(take), order));
+    const auto low     = _mm512_movepi8_mask(rays);
+    const auto ends    = _mm512_movepi8_mask(_mm512_add_epi8(rays, rays));
+    const auto blocked = _mm512_mask_bitshuffle_epi64_mask(low, _mm512_set1_epi64(occupied), rays);
+    const auto reach   = _kxor_mask64(_kxor_mask64(blocked, _kadd_mask64(blocked, low)), ends);
+    const auto take    = _mm512_mask_bitshuffle_epi64_mask(reach, _mm512_set1_epi64(target), rays);
 
     const auto write = [&](const __m512i moves, u32 mask) {
         const int  count  = popcount(mask);
@@ -103,8 +95,8 @@ Move* emit_sliders(
         list += count;
     };
 
-    write(_mm512_shuffle_i64x2(a, b, 0xee), u32(selected));
-    write(_mm512_shuffle_i64x2(c, d, 0xee), u32(selected >> 32));
+    write(_mm512_shuffle_i64x2(a, b, 0x99), u32(take));
+    write(_mm512_shuffle_i64x2(c, d, 0x99), u32(take >> 32));
 
     return list;
 }
@@ -123,7 +115,19 @@ inline Move* splat_pawn_moves(Move* moveList, Bitboard to_bb) {
     return moveList + popcount(to_bb);
 }
 
+template<PieceType Pt>
 inline Move* splat_moves(Move* moveList, Square from, Bitboard to_bb) {
+    if constexpr (Pt == BISHOP || Pt == ROOK)
+    {
+        const auto&   row   = RayPackets<Pt>[from];
+        const __m128i rays  = _mm_loadu_epi8(row.rays);
+        const __m256i moves = _mm256_loadu_epi16(row.moves);
+        const auto    take  = _mm_bitshuffle_epi64_mask(_mm_set1_epi64x(to_bb), rays);
+
+        _mm256_storeu_epi16(moveList, _mm256_maskz_compress_epi16(take, moves));
+        return moveList + popcount(to_bb);
+    }
+
     assert(popcount(to_bb) <= 32);  // Q can attack up to 27 squares
 
     const __m512i fromVec = _mm512_set1_epi16(Move(from, SQUARE_ZERO).raw());
@@ -147,9 +151,46 @@ inline Move* splat_pawn_moves(Move* moveList, Bitboard to_bb) {
     return moveList;
 }
 
+template<PieceType Pt>
 inline Move* splat_moves(Move* moveList, Square from, Bitboard to_bb) {
-    while (to_bb)
-        *moveList++ = Move(from, pop_lsb(to_bb));
+    const auto ascending = [&](Bitboard b) {
+        while (b)
+            *moveList++ = Move(from, pop_lsb(b));
+    };
+
+    if ((Pt == BISHOP || Pt == ROOK) && more_than_one(to_bb))
+    {
+        const auto descending = [&](Bitboard b) {
+            while (b)
+            {
+                const Square to = msb(b);
+                b ^= to;
+                *moveList++ = Move(from, to);
+            }
+        };
+
+        // Nearest square first on each ray
+        const Bitboard below  = square_bb(from) - 1;
+        const Bitboard higher = to_bb & ~below;
+        const Bitboard lower  = to_bb & below;
+
+        if constexpr (Pt == BISHOP)
+        {
+            const Bitboard diag = Attacks::diag_mask_bb(from);
+            ascending(higher & diag);   // NE
+            ascending(higher & ~diag);  // NW
+            descending(lower & ~diag);  // SE
+            descending(lower & diag);   // SW
+        }
+        else
+        {
+            ascending(higher);  // East, then north
+            descending(lower);  // West, then south
+        }
+    }
+    else
+        ascending(to_bb);
+
     return moveList;
 }
 
@@ -277,7 +318,7 @@ Move* generate_moves(const Position& pos, Move* moveList, Bitboard target, Color
         Square   from = pop_lsb(bb);
         Bitboard b    = Attacks::attacks_bb(Pt, from, pos.pieces()) & target;
 
-        moveList = splat_moves(moveList, from, b);
+        moveList = splat_moves<Pt>(moveList, from, b);
     }
 
     if constexpr (Pt != KNIGHT)  // pinned knights cannot move
@@ -289,7 +330,7 @@ Move* generate_moves(const Position& pos, Move* moveList, Bitboard target, Color
             Bitboard b    = Attacks::attacks_bb(Pt, from, pos.pieces()) & target;
             b &= Attacks::line_bb(ksq, from);
 
-            moveList = splat_moves(moveList, from, b);
+            moveList = splat_moves<Pt>(moveList, from, b);
         }
     }
 
@@ -349,7 +390,7 @@ Move* generate(const Position& pos, Move* moveList) {
 
     Bitboard b = Attacks::attacks_bb(KING, ksq) & target;
     if (b)
-        moveList = splat_moves(moveList, ksq, b & ~pos.threats_by(ALL_PIECES));
+        moveList = splat_moves<KING>(moveList, ksq, b & ~pos.threats_by(ALL_PIECES));
 
     if (Type == QUIETS && pos.can_castle(us & ANY_CASTLING))
     {
