@@ -18,6 +18,7 @@
 
 #include "movegen.h"
 
+#include <array>
 #include <cassert>
 #include <initializer_list>
 
@@ -34,6 +35,79 @@ namespace Stockfish {
 namespace {
 
 #if defined(USE_AVX512ICL)
+
+struct alignas(64) RayPacket {
+    u8  rays[16];  // b6: endpoint, b7: interior
+    u8  order[16];
+    u16 moves[16];
+};
+
+template<PieceType Pt>
+constexpr auto RayPackets = [] {
+    constexpr std::array<Direction, 4> Directions =
+      Pt == BISHOP ? std::array<Direction, 4>{NORTH_EAST, NORTH_WEST, SOUTH_EAST, SOUTH_WEST}
+                   : std::array<Direction, 4>{NORTH, SOUTH, EAST, WEST};
+
+    std::array<RayPacket, SQUARE_NB + 1> table{};
+
+    for (Square s = SQ_A1; s <= SQ_H8; ++s)
+    {
+        const Bitboard squares = Attacks::attacks_bb(Pt, s);
+
+        auto& row = table[s];
+        int   n   = 0;
+
+        for (Direction d : Directions)
+        {
+            const int start = n;
+            for (Square to = s; Attacks::safe_destination(to, d);)
+            {
+                to += d;
+                const int pos  = constexpr_popcount(squares & (square_bb(to) - 1));
+                row.rays[n]    = u8(to) | 0x80;
+                row.moves[pos] = Move(s, to).raw();
+                row.order[pos] = u8(n++);
+            }
+            if (n != start)
+                row.rays[n - 1] ^= 0xc0;
+        }
+        for (int j = n; j < 16; ++j)
+            row.order[j] = 0x80;
+    }
+
+    return table;
+}();
+
+Move* emit_sliders(
+  Move* list, Bitboard occupied, Bitboard target, Bitboard bishops, Bitboard rooks) {
+    const __m512i a  = _mm512_load_si512(&RayPackets<BISHOP>[_tzcnt_u64(bishops)]);
+    const __m512i b  = _mm512_load_si512(&RayPackets<BISHOP>[_tzcnt_u64(bishops & (bishops - 1))]);
+    const __m512i c  = _mm512_load_si512(&RayPackets<ROOK>[_tzcnt_u64(rooks)]);
+    const __m512i d  = _mm512_load_si512(&RayPackets<ROOK>[_tzcnt_u64(rooks & (rooks - 1))]);
+    const __m512i ab = _mm512_shuffle_i64x2(a, b, 0x44);
+    const __m512i cd = _mm512_shuffle_i64x2(c, d, 0x44);
+    const __m512i rays  = _mm512_shuffle_i64x2(ab, cd, 0x88);
+    const __m512i order = _mm512_shuffle_i64x2(ab, cd, 0xdd);
+
+    const auto low      = _mm512_movepi8_mask(rays);
+    const auto ends     = _mm512_movepi8_mask(_mm512_add_epi8(rays, rays));
+    const auto blocked  = _mm512_mask_bitshuffle_epi64_mask(low, _mm512_set1_epi64(occupied), rays);
+    const auto reach    = _kxor_mask64(_kxor_mask64(blocked, _kadd_mask64(blocked, low)), ends);
+    const auto take     = _mm512_mask_bitshuffle_epi64_mask(reach, _mm512_set1_epi64(target), rays);
+    const auto selected = _mm512_movepi8_mask(_mm512_shuffle_epi8(_mm512_movm_epi8(take), order));
+
+    const auto write = [&](const __m512i moves, u32 mask) {
+        const int  count  = popcount(mask);
+        const auto chosen = _mm512_maskz_compress_epi16(mask, moves);
+        _mm512_mask_storeu_epi16(list, (u32(1) << count) - 1, chosen);
+        list += count;
+    };
+
+    write(_mm512_shuffle_i64x2(a, b, 0xee), u32(selected));
+    write(_mm512_shuffle_i64x2(c, d, 0xee), u32(selected >> 32));
+
+    return list;
+}
 
 template<Direction offset>
 inline Move* splat_pawn_moves(Move* moveList, Bitboard to_bb) {
@@ -250,8 +324,23 @@ Move* generate(const Position& pos, Move* moveList) {
         moveList = us == WHITE ? generate_pawn_moves<WHITE, Type>(pos, moveList, target)
                                : generate_pawn_moves<BLACK, Type>(pos, moveList, target);
         moveList = generate_moves<KNIGHT>(pos, moveList, target, us);
-        moveList = generate_moves<BISHOP>(pos, moveList, target, us);
-        moveList = generate_moves<ROOK>(pos, moveList, target, us);
+
+#if defined(USE_AVX512ICL)
+        const Bitboard bishops  = pos.pieces(us, BISHOP);
+        const Bitboard rooks    = pos.pieces(us, ROOK);
+        const Bitboard moreB    = bishops & (bishops - 1);
+        const Bitboard moreR    = rooks & (rooks - 1);
+        const Bitboard overflow = (moreB & (moreB - 1)) | (moreR & (moreR - 1));
+
+        if (more_than_one(bishops | rooks)
+            && !(overflow | (pos.blockers_for_king(us) & (bishops | rooks))))
+            moveList = emit_sliders(moveList, pos.pieces(), target, bishops, rooks);
+        else
+#endif
+        {
+            moveList = generate_moves<BISHOP>(pos, moveList, target, us);
+            moveList = generate_moves<ROOK>(pos, moveList, target, us);
+        }
         moveList = generate_moves<QUEEN>(pos, moveList, target, us);
     }
 
