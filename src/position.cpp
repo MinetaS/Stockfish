@@ -123,7 +123,7 @@ inline void swap_nibble(std::array<u8, 32>& p, Square s1, Square s2) {
 
 #ifdef USE_AVX512ICL
 
-__m128i threat_neighbors(Square s, Bitboard occupied) {
+sf_always_inline __m512i threat_neighbors(Square s, Bitboard occupied) {
     alignas(64) static constexpr auto Rays = [] {
         constexpr Direction Directions[] = {NORTH, EAST, NORTH_EAST, NORTH_WEST,
                                             SOUTH, WEST, SOUTH_WEST, SOUTH_EAST};
@@ -138,24 +138,9 @@ __m128i threat_neighbors(Square s, Bitboard occupied) {
         return rays;
     }();
 
-    static constexpr auto Knights = [] {
-        std::array<std::array<u8, 8>, SQUARE_NB> knights{};
-
-        for (Square sq = SQ_A1; sq <= SQ_H8; ++sq)
-        {
-            int i = 0;
-            for (int d : {-17, -15, -10, -6, 6, 10, 15, 17})
-                knights[sq][i++] = safe_destination(sq, d) ? u8(sq + d) : 255;
-        }
-
-        return knights;
-    }();
-
     const __m512i occ = _mm512_and_si512(_mm512_load_si512(&Rays[s]), _mm512_set1_epi64(occupied));
     const __m512i low = _mm512_mask_sub_epi64(occ, 0x0F, _mm512_setzero_si512(), occ);
-    const __m512i clz = _mm512_lzcnt_epi64(_mm512_and_si512(occ, low));
-    const __m128i sqs = _mm512_cvtepi64_epi8(_mm512_sub_epi64(_mm512_set1_epi64(63), clz));
-    return _mm_unpacklo_epi64(sqs, _mm_loadl_epi64(reinterpret_cast<const __m128i*>(&Knights[s])));
+    return _mm512_lzcnt_epi64(_mm512_and_si512(occ, low));
 }
 
 void update_move_threats(
@@ -164,16 +149,16 @@ void update_move_threats(
                   && DirtyThreat::ThreatenedSqOffset == 8 && DirtyThreat::PcOffset == 20
                   && DirtyThreat::ThreatenedPcOffset == 16);
 
-    struct alignas(64) Tables {
-        std::array<u8, 64> outgoing, incoming, geometry, tags, selectors;
+    struct alignas(64) SlotTable {
+        std::array<u8, 64> outgoing, incoming, geometry, tags, selectors, rayIndex;
     };
 
     // Slots 0..47 are the source, victim and new occupant, 16 each.
     // Slots 48..63 connect opposite rays through the source and destination.
-    constexpr u8 Orthogonal = 1, Diagonal = 2, Jump = 4, Up = 8, Down = 16;
+    constexpr u8 Orthogonal = 1, Diagonal = 2, Jump = 4, Up = 64, Down = 128;
 
-    static constexpr auto tables = [] {
-        Tables t{};
+    static constexpr auto Slots = [] {
+        SlotTable t{};
 
         for (int a = 1; a <= 7; ++a)
         {
@@ -198,26 +183,53 @@ void update_move_threats(
         {
             t.geometry[i]  = i < 48 && (i & 8) ? Jump : i & 2 ? Diagonal : Orthogonal;
             t.tags[i]      = i | (i >= 32 && i < 56 ? 128 : 0);
-            t.selectors[i] = i / 4;
+            t.selectors[i] = 64 + i / 4;
+        }
+
+        for (int i = 0; i < 8; ++i)
+        {
+            t.rayIndex[i] = t.rayIndex[48 + i] = 8 * i;
+            t.rayIndex[16 + i] = t.rayIndex[32 + i] = t.rayIndex[56 + i] = 64 + 8 * i;
+            t.rayIndex[8 + i] = t.rayIndex[24 + i] = t.rayIndex[40 + i] = 1;
         }
 
         return t;
     }();
 
-    // Both occupants of a capture square see the same neighbours once
-    // the source has been removed. Contacts with the source are in src.
+    static constexpr auto Knights = [] {
+        std::array<std::array<u8, 8>, SQUARE_NB> knights{};
+
+        for (Square sq = SQ_A1; sq <= SQ_H8; ++sq)
+        {
+            int i = 0;
+            for (int d : {-17, -15, -10, -6, 6, 10, 15, 17})
+                knights[sq][i++] = safe_destination(sq, d) ? u8(sq + d) : 255;
+        }
+
+        return knights;
+    }();
+
     const Piece   captured = pos.piece_on(to);
-    const __m128i src      = threat_neighbors(from, pos.pieces());
-    const __m128i dst      = threat_neighbors(to, pos.pieces() ^ from);
+    const __m512i src      = threat_neighbors(from, pos.pieces());
+    const __m512i dst      = threat_neighbors(to, pos.pieces() ^ from);
     const __m512i board    = _mm512_maskz_loadu_epi8(~square_bb(from), pos.piece_array().data());
     const __m512i opp      = _mm512_xor_si512(AllSquares, _mm512_set1_epi8(4));
 
-    __m512i b = _mm512_inserti32x4(_mm512_broadcast_i32x4(dst), src, 0);
-    b         = _mm512_inserti32x4(b, _mm_unpacklo_epi64(src, dst), 3);
+    constexpr i64 R = 0x3F3F3F3F3F3F3F3FLL;
+
+    __m512i base = _mm512_set_epi64(R, R, 0, R, 0, R, 0, R);
+    base         = _mm512_mask_broadcastq_epi64(
+      base, 0x28, _mm_loadl_epi64(reinterpret_cast<const __m128i*>(&Knights[to])));
+    base = _mm512_mask_broadcastq_epi64(
+      base, 0x02, _mm_loadl_epi64(reinterpret_cast<const __m128i*>(&Knights[from])));
+
+    const __m512i clz = _mm512_permutex2var_epi8(src, _mm512_load_si512(&Slots.rayIndex), dst);
+    const __m512i b   = _mm512_sub_epi8(base, clz);
+
     __m512i a = _mm512_mask_set1_epi8(_mm512_set1_epi8(to), 0xFFFF, from);
     a         = _mm512_mask_shuffle_epi8(a, 0xFFFF000000000000ULL, b, opp);
 
-    const __m512i pb = _mm512_maskz_permutexvar_epi8(~_mm512_movepi8_mask(b), b, board);
+    const __m512i pb = _mm512_permutex2var_epi8(board, b, _mm512_setzero_si512());
     __m512i       pa = _mm512_mask_set1_epi8(_mm512_set1_epi8(moved), 0xFFFF, pos.piece_on(from));
     pa               = _mm512_mask_set1_epi8(pa, 0xFFFF0000, captured);
     pa               = _mm512_mask_shuffle_epi8(pa, 0xFFFF000000000000ULL, pb, opp);
@@ -227,46 +239,41 @@ void update_move_threats(
     const __m512i rule = _mm512_or_si512(_mm512_slli_epi16(_mm512_shuffle_epi8(classes, pa), 3),
                                          _mm512_shuffle_epi8(classes, pb));
 
-    // On the diagonal slots only the first step (7 or 9) permits pawn attacks.
+    // Square distances are at most 63, so subtracting 10 sets both high bits
+    // only for the first diagonal step (7 or 9) in the pawn slots.
     const __m512i pawns =
       _mm512_broadcast_i32x4(_mm_setr_epi8(0, 0, Up, Up, 0, 0, Down, Down, 0, 0, 0, 0, 0, 0, 0, 0));
-    const __m512i   distance = _mm512_abs_epi8(_mm512_sub_epi8(a, b));
-    const __mmask64 adjacent = _mm512_cmple_epu8_mask(distance, _mm512_set1_epi8(9));
-    const __m512i   lines    = _mm512_load_si512(&tables.geometry);
-    const __m512i   active   = _mm512_mask_add_epi8(lines, adjacent, lines, pawns);
+    const __m512i distance = _mm512_abs_epi8(_mm512_sub_epi8(a, b));
+    const __m512i adjacent = _mm512_sub_epi8(distance, _mm512_set1_epi8(10));
+    const __m512i lines    = _mm512_load_si512(&Slots.geometry);
+    const __m512i active   = _mm512_ternarylogic_epi32(lines, adjacent, pawns, 0xF8);
 
-    // A capture leaves the destination occupied. On a quiet move along
-    // a ray, identical neighbours signal a line that stays blocked.
-    const u64  skip     = captured ? 0xFF00000000000000ULL
-                                   : u64(u8(_mm_cmpeq_epi8_mask(src, dst))) * 0x0101000000000000ULL;
-    const auto outRules = _mm512_permutexvar_epi8(rule, _mm512_load_si512(&tables.outgoing));
-    const auto inRules  = _mm512_permutexvar_epi8(rule, _mm512_load_si512(&tables.incoming));
-    const u64  out      = _mm512_test_epi8_mask(active, outRules) & ~skip;
-    const u64  in       = _mm512_test_epi8_mask(active, inRules) & 0x0000FFFFFFFFFFFFULL;
-    const int  n        = popcount(out);
-    const int  count    = n + popcount(in);
+    const u64     skip     = captured ? 0xFF00000000000000ULL
+                                      : u64(_mm512_cmpeq_epi64_mask(src, dst)) * 0x0101000000000000ULL;
+    const __m512i outRules = _mm512_permutexvar_epi8(rule, _mm512_load_si512(&Slots.outgoing));
+    const __m512i inRules  = _mm512_permutexvar_epi8(rule, _mm512_load_si512(&Slots.incoming));
+    const u64     out      = _mm512_test_epi8_mask(active, outRules) & ~skip;
+    const u64     in       = _mm512_test_epi8_mask(active, inRules) & 0x0000FFFFFFFFFFFFULL;
+    const int     n        = popcount(out);
+    const int     count    = n + popcount(in);
 
-    // Bit 6 selects the direction in a two-table permutation. Bit 7 is
-    // the sign of the change, preserved as bit 31 of the dirty record.
-    const __m512i tags   = _mm512_load_si512(&tables.tags);
+    const __m512i tags   = _mm512_load_si512(&Slots.tags);
     const __m512i direct = _mm512_maskz_compress_epi8(out, tags);
     const __m512i reverse =
       _mm512_maskz_compress_epi8(in, _mm512_or_si512(tags, _mm512_set1_epi8(64)));
     const __m512i ab = _mm512_or_si512(_mm512_slli_epi16(pa, 4), pb);
     const __m512i ba = _mm512_or_si512(_mm512_slli_epi16(pb, 4), pa);
 
-    // One selector per byte of a DirtyThreat. Toggle bit 6 in the second
-    // byte to fetch the other square. The list has room for a full last store.
     auto* list = dts.list.make_space(count);
     int   i    = 0;
     do
     {
         const __m512i lane =
-          _mm512_add_epi8(_mm512_set1_epi8(i), _mm512_load_si512(&tables.selectors));
-        const __mmask64 back  = _mm512_cmpge_epi8_mask(lane, _mm512_set1_epi8(n));
-        const __m512i   index = _mm512_mask_add_epi8(lane, back, lane, _mm512_set1_epi8(64 - n));
-        const __m512i   id    = _mm512_permutex2var_epi8(direct, index, reverse);
-        const __m512i   sqs =
+          _mm512_add_epi8(_mm512_set1_epi8(i), _mm512_load_si512(&Slots.selectors));
+        const __m512i index =
+          _mm512_min_epu8(lane, _mm512_sub_epi8(lane, _mm512_set1_epi8(64 + n)));
+        const __m512i id = _mm512_permutex2var_epi8(reverse, index, direct);
+        const __m512i sqs =
           _mm512_permutex2var_epi8(a, _mm512_xor_si512(id, _mm512_set1_epi32(0x4000)), b);
         const __m512i pcs  = _mm512_permutex2var_epi8(ab, id, ba);
         const __m512i data = _mm512_mask_mov_epi8(sqs, 0x4444444444444444ULL, pcs);
