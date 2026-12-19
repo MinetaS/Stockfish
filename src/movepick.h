@@ -30,6 +30,13 @@ class Position;
 
 enum Stages : i8;
 
+#ifdef USE_AVX512ICL
+struct RoutedQuiets {
+    u64  good, bad;
+    Move moves[64];
+};
+#endif
+
 // The MovePicker class is used to pick one legal move at a time from the
 // current position. The most important method is next_move(), which emits one
 // new legal move on every call, until there are no moves left, when
@@ -75,6 +82,9 @@ class MovePicker {
     int                          ply;
     bool                         skipQuiets = false;
     ExtMove                      moves[MAX_MOVES];
+#ifdef USE_AVX512ICL
+    RoutedQuiets quiets;
+#endif
 };
 
 }  // namespace Stockfish

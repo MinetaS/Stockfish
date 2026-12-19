@@ -42,9 +42,19 @@ enum Stages : i8 {
     EVASION,
 
     PROBCUT,
+
+#ifdef USE_AVX512ICL
+    ROUTED_QUIETS,
+#endif
 };
 
 namespace {
+
+constexpr int kGoodQuietThreshold = -14000;
+constexpr int kQuietSortFactor    = -3560;
+constexpr int kThreatWeight       = 20;
+constexpr int kCheckBonus         = 16384;
+constexpr int kCheckThreshold     = -75;
 
 #ifdef USE_AVX512
 // Sorts up to 16 moves.
@@ -91,13 +101,9 @@ struct MoveSorter {
 
     #ifdef USE_AVX512ICL
 
-//           Original scored ExtMove array
-//                         |
-//               Load and deinterleave
-//                         |
-//          +--------------+--------------+
+//   Generated moves                History scores
 //          |                             |
-//   Original moves                Original scores
+//          +------------> Add threat and check bonuses
 //          |                             |
 //          |                   Compare against limit
 //          |                             |
@@ -119,11 +125,9 @@ struct MoveSorter {
 //          |                             |
 //          +----------------+------------+
 //                           |
-//               Permute moves and scores
+//              Permute moves and phase tags
 //                           |
-//                  Reinterleave records
-//                           |
-//                 Original array updated
+//             Packed moves with good/bad masks
 
 template<int Length, int Step = Length / 2>
 sf_always_inline __m512i merge_quiet_keys(__m512i x) {
@@ -146,35 +150,84 @@ sf_always_inline __m512i merge_quiet_keys(__m512i x) {
         return result;
 }
 
-void route_quiets(ExtMove* dst, int n, int limit) {
-    static_assert(sizeof(ExtMove) == 8);
-    // Warning: ensure ExtMove[0:15] is data and ExtMove[32:63] is value
+void route_quiets(RoutedQuiets&           dst,
+                  const MoveList<QUIETS>& ml,
+                  const int*              scores,
+                  const Position&         pos,
+                  const Bitboard*         threats,
+                  Move                    ttMove,
+                  int                     limit) {
+    static_assert(sizeof(Move) == 2 && sizeof(Piece) == 1 && Move::ToSqShift == 0);
 
-    assert(1 < n && n <= 64);
+    assert(ml.size() <= 64);
 
-    __m512i         scores[4]{}, moves[4]{};
+    constexpr int P = 1 << PAWN;
+    constexpr int N = 1 << KNIGHT;
+    constexpr int B = 1 << BISHOP;
+    constexpr int R = 1 << ROOK;
+    constexpr int Q = 1 << QUEEN;
+
+    const int     n     = int(ml.size());
+    const u64     valid = _bzhi_u64(~u64(0), n);
+    const __m512i lo    = _mm512_maskz_loadu_epi16(__mmask32(valid), ml.begin());
+    const __m512i hi    = _mm512_maskz_loadu_epi16(__mmask32(valid >> 32), ml.begin() + 32);
+
+    __m512i danger = _mm512_maskz_set1_epi8(threats[QUEEN], Q);
+    danger         = _mm512_mask_set1_epi8(danger, threats[ROOK], Q | R);
+    danger         = _mm512_mask_set1_epi8(danger, threats[KNIGHT], Q | R | B | N);
+
+    __m512i checks = _mm512_maskz_set1_epi8(pos.check_squares(KNIGHT), N);
+    checks         = _mm512_mask_set1_epi8(checks, pos.check_squares(BISHOP), B | Q);
+    checks         = _mm512_mask_set1_epi8(checks, pos.check_squares(ROOK), R | Q);
+    checks         = _mm512_mask_set1_epi8(checks, pos.check_squares(PAWN), P | B | Q);
+
+    const __m512i even  = _mm512_add_epi8(AllSquares, AllSquares);
+    const __m512i to    = _mm512_permutex2var_epi8(lo, even, hi);
+    const __m512i from  = _mm512_permutex2var_epi8(_mm512_srli_epi16(lo, Move::FromSqShift), even,
+                                                   _mm512_srli_epi16(hi, Move::FromSqShift));
+    const __m512i board = _mm512_loadu_si512(pos.piece_array().data());
+    const __m512i types =
+      _mm512_and_si512(_mm512_permutexvar_epi8(from, board), _mm512_set1_epi8(7));
+    const __m512i bits =
+      _mm512_broadcast_i32x4(_mm_setr_epi8(0, P, N, B, R, Q, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0));
+    const __m512i moving = _mm512_shuffle_epi8(bits, types);
+
+    u64 bonus = _mm512_mask_test_epi8_mask(valid, moving, _mm512_permutexvar_epi8(to, checks));
+    for (u64 pending = bonus; pending;)
+    {
+        const int j = pop_lsb(pending);
+        if (!pos.see_ge(ml.begin()[j], kCheckThreshold))
+            bonus ^= u64(1) << j;
+    }
+
+    const u64 leaving  = _mm512_test_epi8_mask(moving, _mm512_permutexvar_epi8(from, danger));
+    const u64 entering = _mm512_test_epi8_mask(moving, _mm512_permutexvar_epi8(to, danger));
+
+    __m512i adjustments = _mm512_maskz_mov_epi8(
+      leaving ^ entering, _mm512_mask_add_epi8(types, entering, types, _mm512_set1_epi8(8)));
+    const __m512i values =
+      _mm512_mullo_epi32(_mm512_loadu_si512(PieceValue), _mm512_set1_epi32(kThreatWeight));
+    const __m512i prices = _mm512_mask_sub_epi32(values, 0xFF00, _mm512_setzero_si512(), values);
+
     alignas(64) int keys[64 + 16];
-    u64             selected = 0;
-    int             count    = 0;
-
-    const __m512i lanes = _mm512_cvtepu8_epi32(_mm512_castsi512_si128(AllSquares));
-    const __m512i odd   = _mm512_slli_epi32(lanes, 1);
-    const __m512i even  = _mm512_add_epi32(odd, _mm512_set1_epi32(1));
-    __mmask64     valid = _bzhi_u64(~u64(0), n);
+    u64             selected = 0, good = 0;
+    int             count = 0;
+    const __m512i   lanes = _mm512_cvtepu8_epi32(_mm512_castsi512_si128(AllSquares));
 
     for (int i = 0; i < n; i += 16)
     {
-        const __m512i lo = _mm512_maskz_loadu_epi64(__mmask8(valid), dst + i);
-        const __m512i hi =
-          n > i + 8 ? _mm512_maskz_loadu_epi64(__mmask8(_kshiftri_mask64(valid, 8)), dst + i + 8)
-                    : _mm512_setzero_si512();
-        moves[i / 16]   = _mm512_permutex2var_epi32(lo, odd, hi);
-        const __m512i v = _mm512_permutex2var_epi32(lo, even, hi);
-        const u16     keep =
-          _mm512_mask_cmpge_epi32_mask(__mmask16(valid), v, _mm512_set1_epi32(limit));
-        valid          = _kshiftri_mask64(valid, 16);
-        scores[i / 16] = v;
+        const __mmask16 mask = __mmask16(valid >> i);
+        const __m512i   tag  = _mm512_cvtepu8_epi32(_mm512_castsi512_si128(adjustments));
+        adjustments = _mm512_shuffle_i32x4(adjustments, adjustments, _MM_SHUFFLE(0, 3, 2, 1));
+
+        __m512i v = _mm512_add_epi32(_mm512_maskz_load_epi32(mask, scores + i),
+                                     _mm512_permutexvar_epi32(tag, prices));
+        v = _mm512_mask_add_epi32(v, __mmask16(bonus >> i), v, _mm512_set1_epi32(kCheckBonus));
+
+        const u16 keep = _mm512_mask_cmpge_epi32_mask(mask, v, _mm512_set1_epi32(limit));
         selected |= u64(keep) << i;
+        good |= u64(_mm512_mask_cmpgt_epi32_mask(mask, v, _mm512_set1_epi32(kGoodQuietThreshold)))
+             << i;
 
         // The maximum possible quiet move score is 624000 thus every key fits
         // in the 32-bit range (64 * 624000 + 63 ~= 40M).
@@ -190,9 +243,8 @@ void route_quiets(ExtMove* dst, int n, int limit) {
     UNROLLED_FOR (int i = 0; i < 6; ++i)
         source = _mm512_permutexvar_epi8(source, source);
 
-    const __m512i unused    = _mm512_set1_epi32(std::numeric_limits<int>::min());
-    const __m512i reverse   = _mm512_sub_epi32(_mm512_set1_epi32(15), lanes);
-    __m512i       sorted[4] = {unused, unused, unused, unused};
+    const __m512i reverse = _mm512_sub_epi32(_mm512_set1_epi32(15), lanes);
+    __m512i       sorted[4]{};
 
     // Prefix: Sort the keys with a bitonic network
     for (int i = 0; i < count; i += 16)
@@ -213,28 +265,32 @@ void route_quiets(ExtMove* dst, int n, int limit) {
         sorted[0] = first;
     }
 
-    // Combine the prefix and suffix
-    for (int i = 0; i < n; i += 16)
-    {
-        const __m512i suffix = _mm512_cvtepu8_epi32(_mm512_castsi512_si128(source));
-        source               = _mm512_shuffle_i32x4(source, source, _MM_SHUFFLE(0, 3, 2, 1));
-        const __m512i prefix = sorted[i / 16];
-        const __m512i slots = _mm512_mask_sub_epi32(suffix, _mm512_cmpgt_epi32_mask(prefix, unused),
-                                                    _mm512_setzero_si512(), prefix);
+    // Extract the low byte of each key
+    const __m512i stride = _mm512_slli_epi32(AllSquares, 2);
+    const __m512i prefix =
+      _mm512_mask_blend_epi64(0xF0, _mm512_permutex2var_epi8(sorted[0], stride, sorted[1]),
+                              _mm512_permutex2var_epi8(sorted[2], stride, sorted[3]));
+    const __m512i slots =
+      _mm512_mask_sub_epi8(source, _bzhi_u64(~u64(0), count), _mm512_setzero_si512(), prefix);
 
-        const auto gather = [&](const __m512i* table) {
-            __m512i result = _mm512_permutex2var_epi32(table[0], slots, table[1]);
-            if (n > 32)
-            {
-                const __m512i high = _mm512_permutex2var_epi32(table[2], slots, table[3]);
-                result             = _mm512_mask_mov_epi32(
-                  result, _mm512_test_epi32_mask(slots, _mm512_set1_epi32(32)), high);
-            }
-            return result;
-        };
+    const __m512i tt   = _mm512_set1_epi16(ttMove.raw());
+    const u64     live = _mm512_mask_cmpneq_epi16_mask(__mmask32(valid), lo, tt)
+                   | (u64(_mm512_mask_cmpneq_epi16_mask(__mmask32(valid >> 32), hi, tt)) << 32);
+    const __m512i one     = _mm512_maskz_set1_epi8(live, 1);
+    const __m512i tags    = _mm512_mask_sub_epi8(one, good, _mm512_setzero_si512(), one);
+    const __m512i ordered = _mm512_permutexvar_epi8(slots, tags);
 
-        MoveSorter{gather(scores), gather(moves)}.write_sorted(dst + i, std::min(16, n - i));
-    }
+    dst.good = _mm512_movepi8_mask(ordered);
+    dst.bad  = _mm512_cmpgt_epi8_mask(ordered, _mm512_setzero_si512());
+
+    const auto emit = [&](int offset, __m256i indices) {
+        _mm512_storeu_si512(dst.moves + offset,
+                            _mm512_permutex2var_epi16(lo, _mm512_cvtepu8_epi16(indices), hi));
+    };
+
+    emit(0, _mm512_castsi512_si256(slots));
+    if (n > 32)
+        emit(32, _mm512_extracti64x4_epi64(slots, 1));
 }
 
     #endif  // USE_AVX512ICL
@@ -310,14 +366,6 @@ void partial_insertion_sort(ExtMove* begin, ExtMove* end, int limit) {
 
     if (end - begin <= 1)
         return;
-
-#ifdef USE_AVX512ICL
-    if (limit != std::numeric_limits<int>::min() && end - begin <= 64)
-    {
-        route_quiets(begin, int(end - begin), limit);
-        return;
-    }
-#endif
 
     ExtMove *sortedEnd = begin, *p = begin;
 
@@ -445,10 +493,20 @@ ExtMove* MovePicker::generate_and_score() {
       Type == QUIETS && ply < LOW_PLY_HISTORY_SIZE ? &(*lowPlyHistory)[ply] : nullptr;
 
     ExtMove* it = cur;
+#ifdef USE_AVX512ICL
+    alignas(64) int scores[64];
+    int*            out   = scores;
+    const bool      route = Type == QUIETS && ml.size() <= 64;
+#endif
     for (const Move move : ml)
     {
+#ifdef USE_AVX512ICL
+        ExtMove  tmp;
+        ExtMove& m = route ? tmp : *it++;
+#else
         ExtMove& m = *it++;
-        m          = move;
+#endif
+        m = move;
 
         const Square    from          = m.from_sq();
         const Square    to            = m.to_sq();
@@ -473,17 +531,25 @@ ExtMove* MovePicker::generate_and_score() {
             value += (*ch3)[pc][to];
             value += (*ch5)[pc][to];
 
+#ifdef USE_AVX512ICL
+            if (route)
+            {
+                *out++ = value;
+                continue;
+            }
+#endif
             // penalty for moving to a square threatened by a lesser piece
             // or bonus for escaping an attack by a lesser piece.
-            int v = 20 * (bool(threatByLesser[pt] & from) - bool(threatByLesser[pt] & to));
+            int v =
+              kThreatWeight * (bool(threatByLesser[pt] & from) - bool(threatByLesser[pt] & to));
             value += PieceValue[pt] * v;
 
             if (lph)
                 value += 8 * (*lph)[m.raw()] / (1 + ply);
 
             // bonus for checks
-            if ((pos.check_squares(pt) & to) && pos.see_ge(m, -75))
-                value += 16384;
+            if ((pos.check_squares(pt) & to) && pos.see_ge(m, kCheckThreshold))
+                value += kCheckBonus;
 
             m.value = value;
         }
@@ -496,6 +562,21 @@ ExtMove* MovePicker::generate_and_score() {
                 m.value = (*mainHist)[m.raw()] + (*ch0)[pc][to];
         }
     }
+
+#ifdef USE_AVX512ICL
+    if constexpr (Type == QUIETS)
+    {
+        if (route)
+        {
+            if (lph)
+                for (usize i = 0; i < ml.size(); ++i)
+                    scores[i] += 8 * (*lph)[ml.begin()[i].raw()] / (1 + ply);
+
+            route_quiets(quiets, ml, scores, pos, threatByLesser, ttMove, kQuietSortFactor * depth);
+            return nullptr;
+        }
+    }
+#endif
     return it;
 }
 
@@ -516,7 +597,6 @@ Move MovePicker::select(Pred filter) {
 // picking the move with the highest score from a list of generated moves.
 Move MovePicker::next_move() {
 
-    constexpr int goodQuietThreshold = -14000;
 dispatch:
     switch (stage)
     {
@@ -555,14 +635,29 @@ dispatch:
             cur    = endBadMoves;
             endCur = generate_and_score<QUIETS>();
 
-            partial_insertion_sort(cur, endCur, -3560 * depth);
+#ifdef USE_AVX512ICL
+            if (!endCur)
+            {
+                stage = ROUTED_QUIETS;
+                cur   = moves;
+                [[fallthrough]];
+
+            case ROUTED_QUIETS :
+                if (quiets.good)
+                    return quiets.moves[pop_lsb(quiets.good)];
+                if (cur < endBadCaptures)
+                    return *cur++;
+                return quiets.bad ? quiets.moves[pop_lsb(quiets.bad)] : Move::none();
+            }
+#endif
+            partial_insertion_sort(cur, endCur, kQuietSortFactor * depth);
 
             stage = GOOD_QUIET;
             [[fallthrough]];
 
         case GOOD_QUIET :
             if (Move move = select([&]() {
-                    if (cur->value > goodQuietThreshold)
+                    if (cur->value > kGoodQuietThreshold)
                         return true;
                     *endBadMoves++ = *cur;
                     return false;
@@ -593,6 +688,10 @@ dispatch:
 
 void MovePicker::skip_quiet_moves() {
     skipQuiets = true;
+#ifdef USE_AVX512ICL
+    if (stage == ROUTED_QUIETS)
+        stage = BAD_MOVES;  // cur already points to the next deferred capture
+#endif
     if (stage == BAD_MOVES || stage == GOOD_QUIET)
         endCur = endBadMoves = endBadCaptures;  // discards current-stage and bad quiet moves
 }
