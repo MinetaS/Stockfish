@@ -406,11 +406,15 @@ sf_always_inline Tile apply_feature_single([[maybe_unused]] IndexType j, Tile ac
       || (defined(USE_SSE2) && !defined(__wasm__) && !defined(__VSX__))
     static_assert(Tiling::NumRegs % 2 == 0);
     prefetch_next_tile(data);
-    const vec_t zero = vec_zero();
+    [[maybe_unused]] const vec_t zero = vec_zero();
     UNROLLED_FOR (IndexType k = 0; k < Tiling::NumRegs; k += 2)
     {
         const vec_t weight = vec_load(reinterpret_cast<const vec_t*>(data) + k / 2);
-        #if defined(USE_PAIRED_WIDENING_ADD)
+        #if defined(USE_AVX512ICL)
+        const vec_t signs = _mm512_gf2p8affine_epi64_epi8(weight, vec_set_8(-128), 0);
+        const vec_t lo    = vec_unpacklo_8(weight, signs);
+        const vec_t hi    = vec_unpackhi_8(weight, signs);
+        #elif defined(USE_PAIRED_WIDENING_ADD)
         const vec_t lo = vec_srai_16(vec_unpacklo_8(zero, weight), 8);
         const vec_t hi = vec_srai_16(vec_unpackhi_8(zero, weight), 8);
         #else
