@@ -705,8 +705,9 @@ endif
 
 ### 3.3 Optimization
 ifeq ($(optimize),yes)
+    CXXFLAGS += -O3 -fno-stack-protector
+    PROFILE_CXXFLAGS := -falign-loops=64
 
-	CXXFLAGS += -O3 -fno-stack-protector
 	# AVX512ICL already explicitly unrolls the fixed-size NNUE kernels.
 	ifneq ($(comp)-$(avx512icl),gcc-yes)
 		CXXFLAGS += -funroll-loops
@@ -923,6 +924,13 @@ ifeq ($(debug),no)
 			endif
 		endif
 	endif
+
+    # Clang doesn't forward -falign-loops to the LTO backend.
+    ifneq (,$(filter Darwin Emscripten,$(TARGET_KERNEL)))
+        PROFILE_LDFLAGS := -Wl,-mllvm,-align-loops=64
+    else
+        PROFILE_LDFLAGS := -Wl,-plugin-opt=-align-loops=64
+    endif
 
 	ifeq ($(comp),$(filter $(comp),clang icx))
 		CXXFLAGS += -flto=full
@@ -1414,42 +1422,42 @@ clang-profile-use icx-profile-use: | $(patsubst %/,%,$(scratch_prefix))
 
 clang-profile-make:
 	$(MAKE) ARCH=$(ARCH) COMP=$(COMP) \
-	EXTRACXXFLAGS='-fprofile-generate ' \
-	EXTRALDFLAGS=' -fprofile-generate' \
+	EXTRACXXFLAGS='-fprofile-generate $(PROFILE_CXXFLAGS)' \
+	EXTRALDFLAGS='-fprofile-generate $(PROFILE_LDFLAGS)' \
 	all
 
 clang-profile-use:
 	$(XCRUN) $(LLVM_PROFDATA) merge -output="$(scratch_prefix)stockfish.profdata" *.profraw
 	$(MAKE) ARCH=$(ARCH) COMP=$(COMP) \
-	EXTRACXXFLAGS='-fprofile-use=$(scratch_prefix)stockfish.profdata' \
-	EXTRALDFLAGS='-fprofile-use ' \
+	EXTRACXXFLAGS='-fprofile-use=$(scratch_prefix)stockfish.profdata $(PROFILE_CXXFLAGS)' \
+	EXTRALDFLAGS='-fprofile-use $(PROFILE_LDFLAGS)' \
 	all
 
 gcc-profile-make:
 	@mkdir -p profdir
 	$(MAKE) ARCH=$(ARCH) COMP=$(COMP) \
-	EXTRACXXFLAGS='-fprofile-generate=profdir' \
+	EXTRACXXFLAGS='-fprofile-generate=profdir $(PROFILE_CXXFLAGS)' \
 	EXTRACXXFLAGS+=$(EXTRAPROFILEFLAGS) \
 	EXTRALDFLAGS='-lgcov' \
 	all
 
 gcc-profile-use:
 	$(MAKE) ARCH=$(ARCH) COMP=$(COMP) \
-	EXTRACXXFLAGS='-fprofile-use=profdir -fno-peel-loops -fno-tracer' \
+	EXTRACXXFLAGS='-fprofile-use=profdir -fno-peel-loops -fno-tracer $(PROFILE_CXXFLAGS)' \
 	EXTRACXXFLAGS+=$(EXTRAPROFILEFLAGS) \
 	EXTRALDFLAGS='-lgcov' \
 	all
 
 icx-profile-make:
 	$(MAKE) ARCH=$(ARCH) COMP=$(COMP) \
-	EXTRACXXFLAGS='-fprofile-instr-generate ' \
+	EXTRACXXFLAGS='-fprofile-instr-generate $(PROFILE_CXXFLAGS)' \
 	EXTRALDFLAGS=' -fprofile-instr-generate' \
 	all
 
 icx-profile-use:
 	$(XCRUN) $(LLVM_PROFDATA) merge -output="$(scratch_prefix)stockfish.profdata" *.profraw
 	$(MAKE) ARCH=$(ARCH) COMP=$(COMP) \
-	EXTRACXXFLAGS='-fprofile-instr-use=$(scratch_prefix)stockfish.profdata' \
+	EXTRACXXFLAGS='-fprofile-instr-use=$(scratch_prefix)stockfish.profdata $(PROFILE_CXXFLAGS)' \
 	EXTRALDFLAGS='-fprofile-use ' \
 	all
 
