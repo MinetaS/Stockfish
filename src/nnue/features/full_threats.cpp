@@ -165,10 +165,9 @@ std::vector<u16> FullThreats::features_of_rows() {
 namespace {
 
 // Number of a row = that of the first one for the two pieces + that of the squares among those of
-// the attacking piece. Both parts are stored times 4, and what is left over says whether there is
-// such a row: not if the sum has bit 1 set. Two pieces of the same type threaten each other, and
-// one of these two threats stands for both: that of the white piece or, if they have the same
-// color, the one downwards.
+// the attacking piece. Both parts are stored times 4. When both directions of a mutual attack
+// are listed, bit 1 of the sum tells us which one to skip. Keep the attack by the white piece
+// or, if they have the same color, the one downwards.
 struct alignas(64) RowTables {
     std::array<u32, PIECE_NB * PIECE_NB> pieces{};  // [attacked][attacker]
     // [type of the attacker][from][to], squares as the side of the attacker sees them
@@ -185,11 +184,10 @@ constexpr RowTables row_tables = [] {
             const auto& first  = threat_luts.lut1[attacker ^ (8 * us)][attacked ^ (8 * us)];
             const bool  mutual = first[0] != first[1];
             const bool  enemy  = color_of(attacked) != us;
-            const bool  none =
-              first[0] == FullThreats::Dimensions || (mutual && enemy && us == BLACK);
+            const u32   flags  = mutual ? (enemy ? 2 * us : 1) : 0;
 
             t.pieces[attacked * PIECE_NB + attacker] =
-              none ? 2 : 4 * (2 * first[0] + us) + (mutual && !enemy);
+              first[0] == FullThreats::Dimensions ? 2 : 4 * (2 * first[0] + us) + flags;
         }
 
     for (PieceType pt : {PAWN, KNIGHT, BISHOP, ROOK, QUEEN})
@@ -212,7 +210,7 @@ constexpr RowTables row_tables = [] {
     return t;
 }();
 
-// Four times the number of the row for White, with bit 1 set if there is no such row.
+// Four times the number of the row for White, with bit 1 set for missing or duplicate rows.
 // The bits of a threat, from the lowest: 6 to, 6 from, 4 attacker, 4 attacked.
 u32 row_number(u32 threat) {
     const u32 turn = (threat >> 15 & 1) * (56 << 6 | 56);  // black attackers
@@ -281,10 +279,14 @@ void FullThreats::list_changed_rows(Color                   perspective,
 
     for (const auto& dirty : diff.list)
     {
-        const u32 number = row_number(dirty.raw() ^ mirror);
+        const u32   number = row_number(dirty.raw() ^ mirror);
+        const auto* row    = RowLists::fetched_row(weights, number / 4 ^ perspective);
 
-        lists.push(RowLists::fetched_row(weights, number / 4 ^ perspective),
-                   dirty.add() != takeBack, ~number >> 1 & 1);
+#ifdef USE_AVX512ICL
+        lists.push(row, dirty.add() != takeBack);
+#else
+        lists.push(row, dirty.add() != takeBack, ~number >> 1 & 1);
+#endif
     }
 }
 
