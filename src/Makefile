@@ -19,17 +19,10 @@
 ### Section 1. General Configuration
 ### ==========================================================================
 
-### Establish the operating system name
+### Host operating system
 KERNEL := $(shell uname -s)
 ifeq ($(KERNEL),Linux)
 	OS := $(shell uname -o)
-endif
-
-### Target operating system (may differ from KERNEL when cross-compiling)
-TARGET_KERNEL := $(KERNEL)
-ifeq ($(COMP),ndk)
-	TARGET_KERNEL := Linux
-	OS := Android
 endif
 
 ### Command prefix to run the built executable (e.g. wine, sde, qemu)
@@ -45,28 +38,6 @@ else
 $(warning *** WINE_PATH is deprecated; use RUN_PREFIX instead. ***)
 endif
 endif
-endif
-
-### Target Windows OS
-ifeq ($(OS),Windows_NT)
-	ifneq ($(COMP),ndk)
-		target_windows = yes
-	endif
-else ifeq ($(COMP),mingw)
-	target_windows = yes
-	ifeq ($(RUN_PREFIX),)
-		RUN_PREFIX := $(shell which wine)
-	endif
-endif
-
-### Executable name
-ifeq ($(target_windows),yes)
-	EXE = stockfish.exe
-else ifneq (,$(findstring wasm,$(ARCH)))
-	TARGET_KERNEL := Emscripten
-	EXE = stockfish.js
-else
-	EXE = stockfish
 endif
 
 ### Installation dir definitions
@@ -100,7 +71,84 @@ OBJS = $(notdir $(SRCS:.cpp=.o))
 SOURCE_DIRS = syzygy nnue nnue/features
 
 ### ==========================================================================
-### Section 2. High-level Configuration
+### Section 2. Compiler & target environment detection
+### ==========================================================================
+
+CXX ?= g++
+
+shell_quote = '$(subst ','"'"',$(1))'
+compiler_path := $(realpath $(shell command -v $(call shell_quote,$(firstword $(CXX))) 2>/dev/null))
+compiler_version := $(shell $(CXX) --version 2>/dev/null)
+
+ifneq ($(firstword $(compiler_version)),include-what-you-use)
+  compiler_macros := $(shell $(CXX) $(CPPFLAGS) $(CXXFLAGS) -dM -E -x c++ - </dev/null 2>/dev/null | awk '{print $$2 "=" $$3}')
+endif
+
+macro_value = $(patsubst $(1)=%,%,$(filter $(1)=%,$(compiler_macros)))
+
+ifneq ($(strip $(COMP)),)
+  override compiler_type := $(strip $(COMP))
+  # TODO: remove this block after fishtest worker update to use CXX
+  ifeq ($(COMP),gcc)
+    override CXX := g++
+  endif
+  ifeq ($(COMP),clang)
+    override CXX := clang++
+  endif
+  # TODO END
+else ifeq ($(firstword $(compiler_version)),include-what-you-use)
+  compiler_type := clang
+else ifneq ($(call macro_value,__INTEL_LLVM_COMPILER),)
+  compiler_type := icx
+else ifneq ($(call macro_value,__clang__),)
+  compiler_type := clang
+else ifneq ($(call macro_value,__GNUC__),)
+  compiler_type := gcc
+else ifneq ($(filter-out help net clean objclean profileclean universalclean format,$(MAKECMDGOALS)),)
+  $(error Cannot detect the compiler for CXX='$(CXX)', set COMP variable manually)
+endif
+
+ifeq ($(compiler_type),clang)
+  compiler_major_version := $(call macro_value,__clang_major__)
+else ifeq ($(compiler_type),gcc)
+  compiler_major_version := $(call macro_value,__GNUC__)
+endif
+
+### Target platform (may differ from the host when cross-compiling)
+TARGET_OS := $(KERNEL)
+
+ifneq ($(filter __MINGW32__=% __MINGW64__=% _WIN32=%,$(compiler_macros)),)
+  TARGET_OS := Windows_NT
+  ifneq ($(OS),Windows_NT)
+    ifeq ($(RUN_PREFIX),)
+      RUN_PREFIX := $(shell which wine)
+    endif
+  endif
+else ifneq ($(filter __ANDROID__=% __ANDROID_NDK__=%,$(compiler_macros)),)
+  TARGET_OS := Android
+  ifneq ($(OS),Android)
+    ifeq ($(compiler_type),clang)
+      target_ndk = yes
+    endif
+  endif
+else ifneq ($(call macro_value,__EMSCRIPTEN__),)
+  TARGET_OS := Emscripten
+else ifneq ($(call macro_value,__linux__),)
+  TARGET_OS := Linux
+else ifneq ($(call macro_value,__APPLE__),)
+  TARGET_OS := Darwin
+endif
+
+ifeq ($(TARGET_OS),Windows_NT)
+  EXE = stockfish.exe
+else ifeq ($(TARGET_OS),Emscripten)
+  EXE = stockfish.js
+else
+  EXE = stockfish
+endif
+
+### ==========================================================================
+### Section 3. High-level Configuration
 ### ==========================================================================
 #
 # flag                --- Comp switch        --- Description
@@ -145,7 +193,7 @@ SOURCE_DIRS = syzygy nnue nnue/features
 # make build ARCH=x86-64-avx512 debug=yes sanitize="address undefined"
 
 
-### 2.1. General and architecture defaults
+### 3.1. General and architecture defaults
 
 ifeq ($(ARCH),)
    ARCH = native
@@ -210,7 +258,7 @@ else
 	CLANG-FORMAT = clang-format
 endif
 
-### 2.2 Architecture specific
+### 3.2 Architecture specific
 
 ifeq ($(findstring x86,$(ARCH)),x86)
 
@@ -472,111 +520,67 @@ endif
 endif
 endif
 
-
 ### ==========================================================================
-### Section 3. Low-level Configuration
+### Section 4. Low-level Configuration
 ### ==========================================================================
 
-### 3.1 Selecting compiler (default = gcc)
-ifeq ($(MAKELEVEL),0)
-       export ENV_CXXFLAGS := $(CXXFLAGS)
-       export ENV_LDFLAGS := $(LDFLAGS)
+### 4.1 Compiler and target flags
+
+SF_CXXFLAGS = -std=c++17 -Wall -Wcast-qual -fno-exceptions $(PGO_CXXFLAGS)
+SF_LDFLAGS  = $(PGO_LDFLAGS)
+
+ifeq ($(UNIVERSAL_SLICE),true)
+  SF_CXXFLAGS += $(UNIVERSAL_SLICE_CXXFLAGS)
+  SF_LDFLAGS  += $(NNUE_EMBED_OBJ) $(UNIVERSAL_SLICE_LDFLAGS)
 endif
 
-CXXFLAGS = $(ENV_CXXFLAGS) -Wall -Wcast-qual -fno-exceptions -std=c++17 $(EXTRACXXFLAGS)
-LDFLAGS = $(ENV_LDFLAGS) $(EXTRALDFLAGS)
-
-ifeq ($(COMP),)
-	COMP=gcc
+ifeq ($(TARGET_OS),Windows_NT)
+  SF_LDFLAGS += -static
 endif
 
-ifeq ($(COMP),gcc)
-	comp=gcc
-	CXX=g++
-	CXXFLAGS += -pedantic -Wextra -Wshadow -Wmissing-declarations
+ifeq ($(compiler_type),gcc)
+  SF_CXXFLAGS += -pedantic -fno-ipa-cp-clone -Wextra -Wshadow -Wmissing-declarations -Wstack-usage=128000
 
-	ifeq ($(arch),$(filter $(arch),armv7 armv8 riscv64))
-		ifeq ($(OS),Android)
-			CXXFLAGS += -m$(bits)
-			LDFLAGS += -m$(bits)
+  ifeq ($(arch),armv7)
+    # With -march=armv7-a, GCC enables TARGET_HAVE_LDREXD and lowers 1-, 2-, 4-,
+    # and 8-byte atomic operations inline using ldrex/strex and ldrexd/strexd
+    # without calling libatomic.
+    SF_CXXFLAGS += -march=armv7-a
+  endif
+else ifeq ($(compiler_type),icx)
+  SF_CXXFLAGS += --intel -pedantic -Wextra -Wshadow -Wmissing-prototypes \
+                 -Wconditional-uninitialized -Wabi -Wdeprecated
+else ifeq ($(compiler_type),clang)
+  ifneq ($(target_ndk),yes)
+    SF_CXXFLAGS += -pedantic -Wextra -Wshadow -Wmissing-prototypes \
+                   -Wconditional-uninitialized -flax-vector-conversions=none
+
+    ifeq ($(filter Darwin OpenBSD FreeBSD Emscripten Windows_NT,$(TARGET_OS)),)
+      ifneq ($(RTLIB),compiler-rt)
+        SF_LDFLAGS += -latomic
+      endif
+    endif
+  endif
+endif
+
+# Append bit flag (-m32/-m64).
+# MinGW GCC and the Android NDK use target-specific compiler drivers.
+ifneq ($(filter gcc clang,$(compiler_type)),)
+  ifneq ($(TARGET_OS),Windows_NT)
+    ifneq ($(target_ndk),yes)
+      ifeq ($(arch),$(filter $(arch),armv7 armv8 riscv64))
+		ifeq ($(target_android),yes)
+          SF_CXXFLAGS += -m$(bits)
+          SF_LDFLAGS  += -m$(bits)
 		endif
-	else ifeq ($(arch),loongarch64)
-		LDFLAGS += -latomic
-	else ifneq ($(arch),wasm32)
-		CXXFLAGS += -m$(bits)
-		LDFLAGS += -m$(bits)
-	endif
-
-	ifeq ($(arch),$(filter $(arch),armv7))
-		LDFLAGS += -latomic
-	endif
-
-	ifneq ($(TARGET_KERNEL),Darwin)
-	ifneq ($(arch),wasm32)
-	   LDFLAGS += -Wl,--no-as-needed
-	endif
-	endif
-endif
-
-ifeq ($(target_windows),yes)
-	LDFLAGS += -static
-endif
-
-ifeq ($(COMP),mingw)
-	comp=mingw
-
-	ifeq ($(bits),64)
-		ifeq ($(shell which x86_64-w64-mingw32-c++-posix 2> /dev/null),)
-			CXX=x86_64-w64-mingw32-c++
-		else
-			CXX=x86_64-w64-mingw32-c++-posix
-		endif
-	else
-		ifeq ($(shell which i686-w64-mingw32-c++-posix 2> /dev/null),)
-			CXX=i686-w64-mingw32-c++
-		else
-			CXX=i686-w64-mingw32-c++-posix
-		endif
-	endif
-	CXXFLAGS += -pedantic -Wextra -Wshadow -Wmissing-declarations
-endif
-
-ifeq ($(COMP),icx)
-	comp=icx
-	CXX=icpx
-	CXXFLAGS += --intel -pedantic -Wextra -Wshadow -Wmissing-prototypes \
-		-Wconditional-uninitialized -Wabi -Wdeprecated
-endif
-
-ifeq ($(COMP),clang)
-	comp=clang
-	CXX=clang++
-	ifeq ($(target_windows),yes)
-		CXX=x86_64-w64-mingw32-clang++
-	endif
-
-	CXXFLAGS += -pedantic -Wextra -Wshadow -Wmissing-prototypes \
-	            -Wconditional-uninitialized -flax-vector-conversions=none
-
-	ifeq ($(filter $(TARGET_KERNEL),Darwin OpenBSD FreeBSD Emscripten),)
-	ifeq ($(target_windows),)
-	ifneq ($(RTLIB),compiler-rt)
-		LDFLAGS += -latomic
-	endif
-	endif
-	endif
-
-	ifeq ($(arch),$(filter $(arch),armv7 armv8 riscv64))
-		ifeq ($(OS),Android)
-			CXXFLAGS += -m$(bits)
-			LDFLAGS += -m$(bits)
-		endif
-	else ifeq ($(arch),loongarch64)
-		LDFLAGS += -latomic
-	else
-		CXXFLAGS += -m$(bits)
-		LDFLAGS += -m$(bits)
-	endif
+      else ifeq ($(arch),loongarch64)
+        SF_LDFLAGS += -latomic
+      else ifneq ($(arch),wasm32)
+        SF_CXXFLAGS += -m$(bits)
+        SF_LDFLAGS  += -m$(bits)
+      endif
+    endif
+  endif
 endif
 
 ifneq ($(MACOSX_VERSION_MIN),)
@@ -585,22 +589,20 @@ else
 	mac_target_flags :=
 endif
 
-ifeq ($(TARGET_KERNEL),Darwin)
+ifeq ($(TARGET_OS),Darwin)
 	ifneq ($(arch),any)
 		mac_target_flags += -arch $(arch)
 	endif
-	CXXFLAGS += $(mac_target_flags)
-	LDFLAGS += $(mac_target_flags)
+	SF_CXXFLAGS += $(mac_target_flags)
+	SF_LDFLAGS += $(mac_target_flags)
 	XCRUN = xcrun
 endif
 
 # To cross-compile for Android, use NDK version r27c or later.
-ifeq ($(COMP),ndk)
-	CXXFLAGS += -stdlib=libc++
-	comp=clang
+ifeq ($(target_ndk),yes)
+	SF_CXXFLAGS += -stdlib=libc++
 	ifeq ($(arch),armv7)
-		CXX=armv7a-linux-androideabi29-clang++
-		CXXFLAGS += -mthumb -march=armv7-a -mfloat-abi=softfp -mfpu=neon
+		SF_CXXFLAGS += -mthumb -march=armv7-a -mfloat-abi=softfp -mfpu=neon
 		ifneq ($(shell which arm-linux-androideabi-strip 2>/dev/null),)
 			STRIP=arm-linux-androideabi-strip
 		else
@@ -608,7 +610,6 @@ ifeq ($(COMP),ndk)
 		endif
 	endif
 	ifeq ($(arch),armv8)
-		CXX=aarch64-linux-android29-clang++
 		ifneq ($(shell which aarch64-linux-android-strip 2>/dev/null),)
 			STRIP=aarch64-linux-android-strip
 		else
@@ -616,7 +617,6 @@ ifeq ($(COMP),ndk)
 		endif
 	endif
 	ifeq ($(arch),x86_64)
-		CXX=x86_64-linux-android29-clang++
 		ifneq ($(shell which x86_64-linux-android-strip 2>/dev/null),)
 			STRIP=x86_64-linux-android-strip
 		else
@@ -624,108 +624,78 @@ ifeq ($(COMP),ndk)
 		endif
 	endif
 	OBJCOPY=llvm-objcopy
-	LDFLAGS += -static-libstdc++
+	SF_LDFLAGS += -static-libstdc++
 endif
 
-### Allow overwriting CXX from command line
-ifdef COMPCXX
-	CXX=$(COMPCXX)
-endif
-
-shell_quote = '$(subst ','"'"',$(1))'
-compiler_path := $(realpath $(shell command -v $(call shell_quote,$(firstword $(CXX))) 2>/dev/null))
-compiler_version := $(shell $(CXX) --version 2>/dev/null)
-
-# llvm-profdata must be version compatible with the specified CXX (be it clang, or the gcc alias)
-# make -j profile-build CXX=clang++-20 COMP=clang
-# Locate the version in the same directory as the compiler used,
-# with fallback to a generic one if it can't be located
-	LLVM_PROFDATA := $(dir $(realpath $(shell which $(CXX) 2> /dev/null)))llvm-profdata
-# for icx
+# Prefer the llvm-profdata installed alongside the selected compiler.
+LLVM_PROFDATA := $(dir $(compiler_path))llvm-profdata
 ifeq ($(wildcard $(LLVM_PROFDATA)),)
-	LLVM_PROFDATA := $(dir $(realpath $(shell which $(CXX) 2> /dev/null)))/compiler/llvm-profdata
+	LLVM_PROFDATA := $(dir $(compiler_path))compiler/llvm-profdata
 endif
 ifeq ($(wildcard $(LLVM_PROFDATA)),)
 	LLVM_PROFDATA := llvm-profdata
 endif
 
-ifeq ($(comp),icx)
+ifeq ($(compiler_type),icx)
 	profile_make = icx-profile-make
 	profile_use = icx-profile-use
-else ifeq ($(comp),clang)
+else ifeq ($(compiler_type),clang)
 	profile_make = clang-profile-make
 	profile_use = clang-profile-use
 else
 	profile_make = gcc-profile-make
 	profile_use = gcc-profile-use
-	ifeq ($(TARGET_KERNEL),Darwin)
+	ifeq ($(TARGET_OS),Darwin)
 		EXTRAPROFILEFLAGS = -fvisibility=hidden
 	endif
 endif
 
-### Sometimes gcc is really clang
-ifeq ($(COMP),gcc)
-	gccisclang := $(findstring clang,$(compiler_version))
-	ifneq ($(gccisclang),)
-		profile_make = clang-profile-make
-		profile_use = clang-profile-use
-	else
-		gccmajorv := $(shell $(CXX) -dumpversion 2>/dev/null | cut -f1 -d.)
-		CXXFLAGS += -Wstack-usage=128000 -fno-ipa-cp-clone
-	endif
-else ifeq ($(COMP),mingw)
-	CXXFLAGS += -fno-ipa-cp-clone
+# Android provides pthreads in libc and Haiku in libroot.
+ifneq ($(target_android),yes)
+ifneq ($(TARGET_OS),Haiku)
+ifneq ($(arch),wasm32)
+	SF_LDFLAGS += -lpthread
+endif
+endif
 endif
 
-# On Android Bionic's C library comes with its own pthread implementation bundled in
-ifneq ($(OS),Android)
-	# Haiku has pthreads in its libroot, so only link it in on other platforms
-	ifneq ($(KERNEL),Haiku)
-		ifneq ($(COMP),ndk)
-		ifneq ($(arch),wasm32)
-			LDFLAGS += -lpthread
-		endif
-		endif
-	endif
-endif
-
-### 3.2.1 Debugging
+### 4.2.1 Debugging
 ifeq ($(debug),no)
-	CXXFLAGS += -DNDEBUG
+	SF_CXXFLAGS += -DNDEBUG
 else
-	CXXFLAGS += -g
-	CXXFLAGS += -D_GLIBCXX_ASSERTIONS -D_GLIBCXX_DEBUG
+	SF_CXXFLAGS += -g
+	SF_CXXFLAGS += -D_GLIBCXX_ASSERTIONS -D_GLIBCXX_DEBUG
 endif
 
-### 3.2.2 Debugging with undefined behavior sanitizers
+### 4.2.2 Debugging with undefined behavior sanitizers
 ifneq ($(sanitize),none)
-        CXXFLAGS += -g3 $(addprefix -fsanitize=,$(sanitize))
-        LDFLAGS += $(addprefix -fsanitize=,$(sanitize))
+        SF_CXXFLAGS += -g3 $(addprefix -fsanitize=,$(sanitize))
+        SF_LDFLAGS += $(addprefix -fsanitize=,$(sanitize))
 endif
 
-### 3.3 Optimization
+### 4.3 Optimization
 ifeq ($(optimize),yes)
 
-	CXXFLAGS += -O3 -fno-stack-protector
+	SF_CXXFLAGS += -O3 -fno-stack-protector
 	# AVX512ICL already explicitly unrolls the fixed-size NNUE kernels.
-	ifneq ($(comp)-$(avx512icl),gcc-yes)
-		CXXFLAGS += -funroll-loops
+	ifneq ($(compiler_type)-$(avx512icl),gcc-yes)
+		SF_CXXFLAGS += -funroll-loops
 	endif
 
-	ifeq ($(comp),gcc)
-		ifeq ($(OS), Android)
-			CXXFLAGS += -fno-gcse -mthumb -march=armv7-a -mfloat-abi=softfp
+	ifeq ($(compiler_type),gcc)
+		ifeq ($(target_android),yes)
+			SF_CXXFLAGS += -fno-gcse -mthumb -march=armv7-a -mfloat-abi=softfp
 		endif
 	endif
 
-	ifeq ($(TARGET_KERNEL),Darwin)
-		ifeq ($(comp),$(filter $(comp),clang icx))
-			CXXFLAGS += -mdynamic-no-pic
+	ifeq ($(TARGET_OS),Darwin)
+		ifeq ($(compiler_type),$(filter $(compiler_type),clang icx))
+			SF_CXXFLAGS += -mdynamic-no-pic
 		endif
 
-		ifeq ($(comp),gcc)
+		ifeq ($(compiler_type),gcc)
 			ifneq ($(arch),arm64)
-				CXXFLAGS += -mdynamic-no-pic
+				SF_CXXFLAGS += -mdynamic-no-pic
 			endif
 		endif
 	endif
@@ -733,271 +703,219 @@ ifeq ($(optimize),yes)
 	# Most Linux toolchains build position independent executables by default. Without
 	# that, lookup tables are indexed directly, like with -mdynamic-no-pic above.
 	# Android requires PIE.
-	ifeq ($(TARGET_KERNEL)-$(arch),Linux-x86_64)
-		ifeq ($(filter Android,$(OS))$(filter yes,$(target_windows)),)
-			CXXFLAGS += -fno-pie
-			LDFLAGS += -no-pie
+	ifeq ($(TARGET_OS)-$(arch),Linux-x86_64)
+		ifneq ($(target_android),yes)
+			SF_CXXFLAGS += -fno-pie
+			SF_LDFLAGS += -no-pie
 		endif
 	endif
 
-	ifeq ($(comp),clang)
-		clangmajorversion := $(shell $(CXX) -dumpversion 2>/dev/null | cut -f1 -d.)
-		ifeq ($(shell expr $(clangmajorversion) \< 16),1)
-			CXXFLAGS += -fexperimental-new-pass-manager
-		endif
+	ifneq ($(filter 11 12 13 14 15,$(compiler_major_version)),)
+		SF_CXXFLAGS += -fexperimental-new-pass-manager
 	endif
 endif
 
-### 3.4 Bits
+### 4.4 Bits
 ifeq ($(bits),64)
-	CXXFLAGS += -DIS_64BIT
+	SF_CXXFLAGS += -DIS_64BIT
 endif
 
-### 3.5 prefetch and popcount
+### 4.5 prefetch and popcount
 ifeq ($(prefetch),yes)
 	ifeq ($(sse),yes)
-		CXXFLAGS += -msse
+		SF_CXXFLAGS += -msse
 	endif
 else
-	CXXFLAGS += -DNO_PREFETCH
+	SF_CXXFLAGS += -DNO_PREFETCH
 endif
 
 ifeq ($(popcnt),yes)
 	ifeq ($(arch),$(filter $(arch),ppc64 ppc64-altivec ppc64-vsx armv7 armv8 arm64 riscv64))
-		CXXFLAGS += -DUSE_POPCNT
+		SF_CXXFLAGS += -DUSE_POPCNT
 	else
-		CXXFLAGS += -msse3 -mpopcnt -DUSE_POPCNT
+		SF_CXXFLAGS += -msse3 -mpopcnt -DUSE_POPCNT
 	endif
 endif
 
-### 3.6 SIMD architectures
+### 4.6 SIMD architectures
 ifeq ($(avx2),yes)
-	CXXFLAGS += -DUSE_AVX2
-	ifeq ($(comp),$(filter $(comp),gcc clang mingw icx))
-		CXXFLAGS += -mavx2 -mbmi
-	endif
+	SF_CXXFLAGS += -DUSE_AVX2
+	SF_CXXFLAGS += -mavx2 -mbmi
 endif
 
 ifeq ($(avxvnni),yes)
-	CXXFLAGS += -DUSE_VNNI -DUSE_AVXVNNI
-	ifeq ($(comp),$(filter $(comp),gcc clang mingw icx))
-		CXXFLAGS += -mavxvnni
-	endif
+	SF_CXXFLAGS += -DUSE_VNNI -DUSE_AVXVNNI
+	SF_CXXFLAGS += -mavxvnni
 endif
 
 ifeq ($(avx512),yes)
-	CXXFLAGS += -DUSE_AVX512
-	ifeq ($(comp),$(filter $(comp),gcc clang mingw icx))
-		CXXFLAGS += -mavx512f -mavx512bw -mavx512dq -mavx512vl
-	endif
+	SF_CXXFLAGS += -DUSE_AVX512
+	SF_CXXFLAGS += -mavx512f -mavx512bw -mavx512dq -mavx512vl
 endif
 
 ifeq ($(vnni512),yes)
-	CXXFLAGS += -DUSE_VNNI
-	ifeq ($(comp),$(filter $(comp),gcc clang mingw icx))
-		CXXFLAGS += -mavx512f -mavx512bw -mavx512vnni -mavx512dq -mavx512vl
-	endif
+	SF_CXXFLAGS += -DUSE_VNNI
+	SF_CXXFLAGS += -mavx512f -mavx512bw -mavx512vnni -mavx512dq -mavx512vl
 endif
 
 ifeq ($(avx512icl),yes)
-	CXXFLAGS += -DUSE_AVX512 -DUSE_VNNI -DUSE_AVX512ICL
-	ifeq ($(comp),$(filter $(comp),gcc clang mingw icx))
-		CXXFLAGS += -mavx512f -mavx512cd -mavx512vl -mavx512dq -mavx512bw -mavx512ifma -mavx512vbmi -mavx512vbmi2 -mavx512vpopcntdq -mavx512bitalg -mavx512vnni -mvpclmulqdq -mgfni -mvaes
-	endif
+	SF_CXXFLAGS += -DUSE_AVX512 -DUSE_VNNI -DUSE_AVX512ICL
+	SF_CXXFLAGS += -mavx512f -mavx512cd -mavx512vl -mavx512dq -mavx512bw -mavx512ifma -mavx512vbmi -mavx512vbmi2 -mavx512vpopcntdq -mavx512bitalg -mavx512vnni -mvpclmulqdq -mgfni -mvaes
 endif
 
 ifeq ($(sse41),yes)
-	CXXFLAGS += -DUSE_SSE41
-	ifeq ($(comp),$(filter $(comp),gcc clang mingw icx))
-		CXXFLAGS += -msse4.1
-	endif
+	SF_CXXFLAGS += -DUSE_SSE41
+	SF_CXXFLAGS += -msse4.1
 endif
 
 ifeq ($(ssse3),yes)
-	CXXFLAGS += -DUSE_SSSE3
-	ifeq ($(comp),$(filter $(comp),gcc clang mingw icx))
-		CXXFLAGS += -mssse3
-	endif
+	SF_CXXFLAGS += -DUSE_SSSE3
+	SF_CXXFLAGS += -mssse3
 endif
 
 ifeq ($(sse2),yes)
-	CXXFLAGS += -DUSE_SSE2
-	ifeq ($(comp),$(filter $(comp),gcc clang mingw icx))
-		CXXFLAGS += -msse2
-	endif
+	SF_CXXFLAGS += -DUSE_SSE2
+	SF_CXXFLAGS += -msse2
 endif
 
 ifeq ($(mmx),yes)
-	ifeq ($(comp),$(filter $(comp),gcc clang mingw icx))
-		CXXFLAGS += -mmmx
-	endif
+	SF_CXXFLAGS += -mmmx
 endif
 
 ifeq ($(altivec),yes)
-	CXXFLAGS += -maltivec
-	ifeq ($(COMP),gcc)
-		CXXFLAGS += -mabi=altivec
+	SF_CXXFLAGS += -maltivec
+	ifeq ($(compiler_type),gcc)
+		SF_CXXFLAGS += -mabi=altivec
 	endif
 endif
 
 ifeq ($(vsx),yes)
-	CXXFLAGS += -mvsx
-	ifeq ($(COMP),gcc)
-		CXXFLAGS += -DNO_WARN_X86_INTRINSICS -DUSE_SSE2
+	SF_CXXFLAGS += -mvsx
+	ifeq ($(compiler_type),gcc)
+		SF_CXXFLAGS += -DNO_WARN_X86_INTRINSICS -DUSE_SSE2
 	endif
 endif
 
 ifeq ($(neon),yes)
-	CXXFLAGS += -DUSE_NEON=$(arm_version)
-	ifeq ($(TARGET_KERNEL),Linux)
-	ifneq ($(COMP),ndk)
+	SF_CXXFLAGS += -DUSE_NEON=$(arm_version)
+	ifeq ($(TARGET_OS),Linux)
+	ifneq ($(target_ndk),yes)
 	ifneq ($(arch),armv8)
-		CXXFLAGS += -mfpu=neon
+		SF_CXXFLAGS += -mfpu=neon
 	endif
 	endif
 	endif
 endif
 
 ifeq ($(dotprod),yes)
-	CXXFLAGS += -march=armv8.2-a+dotprod -DUSE_NEON_DOTPROD
+	SF_CXXFLAGS += -march=armv8.2-a+dotprod -DUSE_NEON_DOTPROD
 endif
 
 ifeq ($(rva23),yes)
-	CXXFLAGS += -march=rv64gcv1p0_zba_zbb_zbs_zicbop_zicond -DUSE_RVV
+	SF_CXXFLAGS += -march=rv64gcv1p0_zba_zbb_zbs_zicbop_zicond -DUSE_RVV
 endif
 
 ifeq ($(lasx),yes)
-	CXXFLAGS += -DUSE_LASX
-	ifeq ($(comp),$(filter $(comp),gcc clang mingw icx))
-		CXXFLAGS += -mlasx
-	endif
+	SF_CXXFLAGS += -DUSE_LASX
+	SF_CXXFLAGS += -mlasx
 endif
 
 ifeq ($(lsx),yes)
-	CXXFLAGS += -DUSE_LSX
-	ifeq ($(comp),$(filter $(comp),gcc clang mingw icx))
-		CXXFLAGS += -mlsx
-	endif
+	SF_CXXFLAGS += -DUSE_LSX
+	SF_CXXFLAGS += -mlsx
 endif
 
 ifeq ($(arch),wasm32)
-	CXXFLAGS += -pthread -msimd128 -DUSE_POPCNT -DNNUE_EMBEDDING_OFF -DUSE_SLOPPY_ATOMICS
-	LDFLAGS += -pthread -sINITIAL_MEMORY=64MB -sALLOW_MEMORY_GROWTH -sSTACK_SIZE=3MB
+	SF_CXXFLAGS += -pthread -msimd128 -DUSE_POPCNT -DNNUE_EMBEDDING_OFF -DUSE_SLOPPY_ATOMICS
+	SF_LDFLAGS += -pthread -sINITIAL_MEMORY=64MB -sALLOW_MEMORY_GROWTH -sSTACK_SIZE=3MB
 	ifeq ($(relaxedsimd),yes)
-		CXXFLAGS += -mrelaxed-simd
+		SF_CXXFLAGS += -mrelaxed-simd
 	endif
 endif
 
-### 3.7 pext
+### 4.7 pext
 ifeq ($(pext),yes)
-	CXXFLAGS += -DUSE_PEXT
-	ifeq ($(comp),$(filter $(comp),gcc clang mingw icx))
-		CXXFLAGS += -mbmi2
-	endif
+	SF_CXXFLAGS += -DUSE_PEXT
+	SF_CXXFLAGS += -mbmi2
 endif
 
 ### Syzygy tablebases
 ifeq ($(syzygy),no)
-	CXXFLAGS += -DNO_TABLEBASES
+	SF_CXXFLAGS += -DNO_TABLEBASES
 endif
 
-### 3.8.1 Try to include git info for versioning
+### 4.8.1 Try to include git info for versioning
 GIT_SHA       := $(shell git rev-parse HEAD 2>/dev/null | cut -c 1-8 || true)
 GIT_DATE      := $(shell git show -s --date=format:%Y%m%d --format=%cd HEAD 2>/dev/null || true)
 GIT_DIFFINDEX := $(shell git update-index --refresh >/dev/null 2>&1; git -c core.filemode=false -c core.autocrlf=false  diff-index --quiet HEAD -- 2>/dev/null; [ $$? -eq 1 ] && echo 1 || true)
 COMPILER_DATE := $(if $(GIT_DATE),,$(shell date +%Y%m%d 2>/dev/null))
 
-### 3.8.2 Try to include architecture
+### 4.8.2 Try to include architecture
 ifneq ($(ARCH), )
-	CXXFLAGS += -DARCH=$(ARCH)
+	SF_CXXFLAGS += -DARCH=$(ARCH)
 endif
 
-### 3.9 Link Time Optimization
-### This is a mix of compile and link time options because the lto link phase
-### needs access to the optimization flags.
-ifeq ($(optimize),yes)
-ifeq ($(debug),no)
-	ifeq ($(arch),wasm32)
-	else ifneq ($(TARGET_KERNEL),Darwin)
-		LLD_BIN := $(shell command -v ld.lld 2>/dev/null)
-		ifeq ($(LLD_BIN),)
-			LLD_BIN := $(shell command -v lld 2>/dev/null)
-		endif
-		ifneq ($(LLD_BIN),)
-			ifeq ($(comp),clang)
-				LDFLAGS += -fuse-ld=lld
-			else ifeq ($(comp),gcc)
-				ifneq ($(gccisclang),)
-					LDFLAGS += -fuse-ld=lld
-				endif
+### 4.9 Link Time Optimization
+# LTO also needs the user's compiler flags during code generation at link time.
+ifeq ($(optimize)-$(debug),yes-no)
+	link_flags = $(strip $(SF_LDFLAGS)) $(CXXFLAGS) $(LDFLAGS)
+	ifeq ($(compiler_type),clang)
+		ifeq ($(filter Darwin Emscripten,$(TARGET_OS)),)
+			LLD_BIN := $(shell command -v ld.lld 2>/dev/null || command -v lld 2>/dev/null)
+			ifneq ($(LLD_BIN),)
+				SF_LDFLAGS += -fuse-ld=lld
 			endif
 		endif
 	endif
 
-	ifeq ($(comp),$(filter $(comp),clang icx))
-		CXXFLAGS += -flto=full
-		ifeq ($(comp),icx)
-			CXXFLAGS += -fwhole-program-vtables
+	ifneq ($(filter clang icx,$(compiler_type)),)
+		SF_CXXFLAGS += -flto=full
+		ifeq ($(compiler_type),icx)
+			SF_CXXFLAGS += -fwhole-program-vtables
 		endif
-		LDFLAGS += $(CXXFLAGS)
-
-# GCC and CLANG use different methods for parallelizing LTO and CLANG pretends to be
-# GCC on some systems.
-	else ifeq ($(comp),gcc)
-		ifeq ($(gccisclang),)
-			lto_jobs := jobserver
-			# lto-partition=balanced is much faster on multi-core systems and
-			# has not been observed to reduce performance for gcc > 13.
-			# It is however not compatible with universal builds.
-			ifeq ($(UNIVERSAL_SLICE),true)
-				CXXFLAGS += -flto -flto-partition=one
-			else ifeq ($(shell test "$(gccmajorv)" -le 13 2>/dev/null && echo true),true)
-				CXXFLAGS += -flto -flto-partition=one
-			else
-				CXXFLAGS += -flto -flto-partition=balanced
-				# Native GCC may not be able to use the MSYS2 make jobserver.
-				ifneq ($(filter MINGW64_NT-%,$(KERNEL)),)
-					lto_jobs := auto
-				endif
-			endif
-			LDFLAGS += $(CXXFLAGS) -flto=$(lto_jobs)
+		SF_LDFLAGS += $(SF_CXXFLAGS)
+	else ifeq ($(compiler_type),gcc)
+		ifeq ($(target_windows),yes)
+			# Static linking with MinGW LTO requires GCC 10.1 or later.
+			SF_CXXFLAGS += -flto -flto-partition=one
+			SF_LDFLAGS += $(SF_CXXFLAGS) -save-temps
 		else
-			CXXFLAGS += -flto=full
-			LDFLAGS += $(CXXFLAGS)
+			# Use one partition for older GCC versions and universal slices.
+			ifneq ($(filter true,$(UNIVERSAL_SLICE))$(filter 9 10 11 12 13,$(compiler_major_version)),)
+				SF_CXXFLAGS += -flto -flto-partition=one
+			else
+				SF_CXXFLAGS += -flto -flto-partition=balanced
+			endif
+			SF_LDFLAGS += $(SF_CXXFLAGS) -flto=jobserver
 		endif
-
-# To use LTO and static linking on Windows,
-# the tool chain requires gcc version 10.1 or later.
-	else ifeq ($(comp),mingw)
-		CXXFLAGS += -flto -flto-partition=one
-		LDFLAGS += $(CXXFLAGS) -save-temps
 	endif
-endif
+else
+	link_flags = $(strip $(SF_LDFLAGS)) $(LDFLAGS)
 endif
 
-### 3.10 Android 5 can only run position independent executables. Note that this
+### 4.10 Android 5 can only run position independent executables. Note that this
 ### breaks Android 4.0 and earlier.
-ifeq ($(OS), Android)
-	CXXFLAGS += -fPIE
-	LDFLAGS += -fPIE -pie
+ifeq ($(target_android),yes)
+	SF_CXXFLAGS += -fPIE
+	SF_LDFLAGS += -fPIE -pie
 endif
 
-### 3.11 Inline settings
+### 4.11 Inline settings
 ifeq ($(optimize), yes)
-	ifeq ($(comp), clang)
-		CXXFLAGS += -Xclang -mllvm -Xclang -inline-threshold=500
+	ifeq ($(compiler_type), clang)
+		SF_CXXFLAGS += -Xclang -mllvm -Xclang -inline-threshold=500
 	endif
 endif
 
 ### ==========================================================================
-### Section 4. Public Targets
+### Section 5. Public Targets
 ### ==========================================================================
 
 help:
 	@echo "" && \
 	echo "To compile stockfish, type: " && \
 	echo "" && \
-	echo "make -j target [ARCH=arch] [COMP=compiler] [COMPCXX=cxx]" && \
+	echo "make -j target [ARCH=arch] [CXX=compiler] [COMP=type]" && \
 	echo "" && \
 	echo "Supported targets:" && \
 	echo "" && \
@@ -1045,13 +963,16 @@ help:
 	echo "loongarch64-lsx         > LoongArch 64-bit with SIMD eXtension" && \
 	echo "loongarch64-lasx        > LoongArch 64-bit with Advanced SIMD eXtension" && \
 	echo "" && \
-	echo "Supported compilers:" && \
+	echo "Set COMP to gcc, clang or icx to override compiler type detection only." && \
+	echo "Use CXXFLAGS and LDFLAGS to append compiler and linker options." && \
 	echo "" && \
-	echo "gcc                     > GNU compiler (default)" && \
-	echo "mingw                   > GNU compiler with MinGW under Windows" && \
-	echo "clang                   > LLVM Clang compiler" && \
-	echo "icx                     > Intel oneAPI DPC++/C++ Compiler" && \
-	echo "ndk                     > Google NDK to cross-compile for Android" && \
+	echo "Example CXX values:" && \
+	echo "" && \
+	echo "g++                             > Default C++ driver (GCC or Clang)" && \
+	echo "clang++                         > LLVM Clang compiler" && \
+	echo "icpx                            > Intel oneAPI DPC++/C++ Compiler" && \
+	echo "x86_64-w64-mingw32-c++          > MinGW GCC targeting Windows" && \
+	echo "aarch64-linux-android29-clang++ > Android NDK targeting ARM64" && \
 	echo "" && \
 	echo "Simple examples. If you don't know what to do, you likely want to run one of: " && \
 	echo "" && \
@@ -1062,9 +983,9 @@ help:
 	echo "Advanced examples, for experienced users: " && \
 	echo "" && \
 	echo "make -j profile-build ARCH=x86-64-avxvnni" && \
-	echo "make -j profile-build ARCH=x86-64-avxvnni COMP=gcc CXX=g++-12.0" && \
+	echo "make -j profile-build ARCH=x86-64-avxvnni CXX=g++-12.0" && \
 	echo 'make -j profile-build ARCH=x86-64-universal RUN_PREFIX="/path/to/sde -future --" CXX=g++-15' && \
-	echo "make -j build ARCH=x86-64-sse41-popcnt COMP=clang" && \
+	echo "make -j build ARCH=x86-64-sse41-popcnt CXX=clang++" && \
 	echo ""
 ifneq ($(SUPPORTED_ARCH), true)
 	@echo "Specify a supported architecture with the ARCH option for more details"
@@ -1080,27 +1001,27 @@ endif
 	format analyze
 
 analyze: net config-sanity objclean
-	$(MAKE) -k ARCH=$(ARCH) COMP=$(COMP) ANALYZE_ONLY=yes $(OBJS)
+	$(MAKE) -k ARCH=$(ARCH) ANALYZE_ONLY=yes $(OBJS)
 
 ifeq ($(UNIVERSAL_BUILD),false)
 build: net config-sanity
-	$(MAKE) ARCH=$(ARCH) COMP=$(COMP) all
+	$(MAKE) ARCH=$(ARCH) all
 
 profile-build: net config-sanity objclean profileclean
 	@echo ""
 	@echo "Step 1/4. Building instrumented executable ..."
-	$(MAKE) ARCH=$(ARCH) COMP=$(COMP) $(profile_make)
+	$(MAKE) ARCH=$(ARCH) $(profile_make)
 	@echo ""
 	@echo "Step 2/4. Running benchmark for pgo-build ..."
 	$(PGOBENCH) > "$(scratch_prefix)PGOBENCH.out" 2>&1
 	tail -n 4 "$(scratch_prefix)PGOBENCH.out"
 	@echo ""
 	@echo "Step 3/4. Building optimized executable ..."
-	$(MAKE) ARCH=$(ARCH) COMP=$(COMP) objclean
-	$(MAKE) ARCH=$(ARCH) COMP=$(COMP) $(profile_use)
+	$(MAKE) ARCH=$(ARCH) objclean
+	$(MAKE) ARCH=$(ARCH) $(profile_use)
 	@echo ""
 	@echo "Step 4/4. Deleting profile data ..."
-	$(MAKE) ARCH=$(ARCH) COMP=$(COMP) profileclean
+	$(MAKE) ARCH=$(ARCH) profileclean
 endif
 
 # Default network filename, read from evaluate.h's EvalFileDefaultName.
@@ -1108,11 +1029,11 @@ macos-lipo: NNUE_NET = $(shell grep -oE 'nn-[0-9a-f]+\.nnue' evaluate.h | head -
 macos-lipo:
 	@echo ""
 	@echo "Step 1/4. Building x86-64 slice (network shared from Apple-silicon slice) ..."
-	CXXFLAGS="-arch x86_64" $(MAKE) build ARCH=x86-64-universal COMP=$(COMP) MACOS_X86_SLICE=1
+	$(MAKE) build ARCH=x86-64-universal MACOS_X86_SLICE=1
 	mv $(EXE) $(EXE)-x86_64
 	@echo ""
 	@echo "Step 2/4. Building Apple silicon slice ..."
-	$(MAKE) profile-build ARCH=apple-silicon COMP=$(COMP)
+	$(MAKE) profile-build ARCH=apple-silicon
 	mv $(EXE) $(EXE)-arm64
 	@echo ""
 	@echo "Step 3/4. Combining slices and locating the embedded network ..."
@@ -1124,11 +1045,11 @@ macos-lipo:
 	@rm -f $(EXE)-x86_64 $(EXE)-arm64
 	@echo "Universal macOS binary built: $(EXE)"
 
-ifeq ($(TARGET_KERNEL),Darwin)
+ifeq ($(TARGET_OS),Darwin)
 # Apple uses ld64 which doesn't have --save-temps
   LTO_OBJ_SUFFIX := .lto.o
   SAVE_TEMPS := -Wl,-object_path_lto,stockfish.lto.o
-else ifeq ($(comp), clang)
+else ifeq ($(compiler_type), clang)
   LTO_OBJ_SUFFIX := .lto.o
   ifeq ($(target_windows),yes)
     SAVE_TEMPS := -Wl,--lto-emit-asm  # ld.lld doesn't have a save temps functionality
@@ -1151,32 +1072,32 @@ MODNAME := $(subst -,_,$(notdir $(CURDIR)))
 universal-object-pgo: objclean profileclean universalclean
 	@echo ""
 	@echo "Step 1/4. Building instrumented executable ..."
-	$(MAKE) ARCH=$(ARCH) COMP=$(COMP) ENV_LDFLAGS='$(ENV_LDFLAGS) $(NNUE_EMBED_OBJ)' $(profile_make)
+	$(MAKE) ARCH=$(ARCH) $(profile_make)
 	@echo ""
 	@echo "Step 2/4. Running benchmark for pgo-build ..."
 	$(PGOBENCH) > PGOBENCH.out 2>&1
 	tail -n 4 PGOBENCH.out
 	@echo ""
 	@echo "Step 3/4. Building optimized object files ..."
-	$(MAKE) ARCH=$(ARCH) COMP=$(COMP) objclean
-	$(MAKE) ARCH=$(ARCH) COMP=$(COMP) ENV_LDFLAGS='$(SAVE_TEMPS) $(NNUE_EMBED_OBJ)' $(profile_use)
+	$(MAKE) ARCH=$(ARCH) objclean
+	$(MAKE) ARCH=$(ARCH) UNIVERSAL_SLICE_LDFLAGS=$(call shell_quote,$(UNIVERSAL_SLICE_LDFLAGS) $(SAVE_TEMPS)) $(profile_use)
 	@echo ""
 ifeq ($(use_lto_emit_asm),yes)
 	@echo "Step 4/4. Renaming ctors and extracting LTO-optimized relocatable object ..."
 	awk -v MODNAME=$(MODNAME) -f ../../universal/rewrite_asm_sections.awk *.lto.s > renamed.s
 # -mcpu=neoverse-v2 (or another CPU supporting dotprod) is required for clang
 # to not complain when assembling
-	$(CXX) -c renamed.s -o stockfish.o $(ASM_FLAGS)
+	$(CXX) -c renamed.s -o stockfish.o $(ASM_FLAGS) $(CXXFLAGS)
 else
 	@echo "Step 4/4. Extracting LTO-optimized relocatable object ..."
 	cp "$(basename $(EXE))$(LTO_OBJ_SUFFIX)" stockfish.o
 endif
 
 universal-object-nopgo: objclean universalclean
-	$(MAKE) ARCH=$(ARCH) COMP=$(COMP) ENV_LDFLAGS='$(SAVE_TEMPS) $(NNUE_EMBED_OBJ)' all
+	$(MAKE) ARCH=$(ARCH) UNIVERSAL_SLICE_LDFLAGS=$(call shell_quote,$(UNIVERSAL_SLICE_LDFLAGS) $(SAVE_TEMPS)) all
 ifeq ($(use_lto_emit_asm),yes)
 	awk -v MODNAME=$(MODNAME) -f ../../universal/rewrite_asm_sections.awk *.lto.s > renamed.s
-	$(CXX) -c renamed.s -o stockfish.o $(ASM_FLAGS)
+	$(CXX) -c renamed.s -o stockfish.o $(ASM_FLAGS) $(CXXFLAGS)
 else
 	cp "$(basename $(EXE))$(LTO_OBJ_SUFFIX)" stockfish.o
 endif
@@ -1226,7 +1147,7 @@ format:
 	$(CLANG-FORMAT) -i $(SRCS) $(OTHER_SRCS) $(HEADERS) -style=file
 
 ### ==========================================================================
-### Section 5. Private Targets
+### Section 6. Private Targets
 ### ==========================================================================
 
 all: $(EXE)
@@ -1262,12 +1183,14 @@ config-sanity: net
 	echo "lsx: '$(lsx)'" && \
 	echo "lasx: '$(lasx)'" && \
 	echo "syzygy: '$(syzygy)'" && \
+	echo "compiler_type: '$(compiler_type)'" && \
 	echo "target_windows: '$(target_windows)'" && \
+	echo "target_android: '$(target_android)'" && \
 	echo "" && \
 	echo "Flags:" && \
 	echo "CXX: $(CXX)" && \
-	echo "CXXFLAGS: $(CXXFLAGS)" && \
-	echo "LDFLAGS: $(LDFLAGS)" && \
+	echo "CXXFLAGS: $(strip $(SF_CXXFLAGS)) $(CXXFLAGS)" && \
+	echo "LDFLAGS: $(link_flags)" && \
 	echo "" && \
 	echo "Testing config sanity. If this fails, try 'make help' ..." && \
 	echo "" && \
@@ -1298,9 +1221,7 @@ config-sanity: net
 	(test "$(lsx)" = "yes" || test "$(lsx)" = "no") && \
 	(test "$(lasx)" = "yes" || test "$(lasx)" = "no") && \
 	(test "$(syzygy)" = "yes" || test "$(syzygy)" = "no") && \
-	(test "$(comp)" = "gcc" || test "$(comp)" = "icx" || test "$(comp)" = "mingw" || \
-	 test "$(comp)" = "clang" || test "$(comp)" = "armv7a-linux-androideabi16-clang" || \
-	 test "$(comp)" = "aarch64-linux-android21-clang")
+	(test "$(compiler_type)" = "gcc" || test "$(compiler_type)" = "icx" || test "$(compiler_type)" = "clang")
 
 .DELETE_ON_ERROR:
 
@@ -1384,7 +1305,7 @@ endif
 link_scratch = $(addprefix $(1),.ltrans* .lto* .wpa* .res) $(dir $(1))-lstdc++.res
 
 ifeq ($(UNIVERSAL_BUILD),false)
-  link_cmd = $(CXX) -o $@ $(OBJS) $(LDFLAGS)$(if $(UNIVERSAL_SLICE_LDFLAGS), $(UNIVERSAL_SLICE_LDFLAGS))
+  link_cmd = $(CXX) -o $@ $(OBJS) $(link_flags)
 
 $(EXE): $(OBJS) $$(call check_force,$$(call cmd_record,$$(link_cmd)))
   ifeq (,$(make_inspection))
@@ -1392,7 +1313,7 @@ $(EXE): $(OBJS) $$(call check_force,$$(call cmd_record,$$(link_cmd)))
   else
 	@$(call build_and_record,$(link_cmd))
   endif
-  ifeq ($(comp):$(filter true,$(UNIVERSAL_SLICE)),mingw:)
+  ifeq ($(compiler_type):$(target_windows):$(filter true,$(UNIVERSAL_SLICE)),gcc:yes:)
 # Move scratch only after linking; universal slices still consume the saved LTO object.
 	@for artifact in $(call link_scratch,$(basename $@)); do \
 	  if [ -f "$$artifact" ]; then mv -f "$$artifact" "$(TEMP_DIR)/" || exit 1; fi; \
@@ -1404,7 +1325,7 @@ $(TEMP_DIR):
 	@mkdir -p $@
 
 source_file = $(or $(firstword $(wildcard $*.cpp $(addsuffix /$*.cpp,$(SOURCE_DIRS)))),$*.cpp)
-compile_cmd = $(strip $(CXX) $(CPPFLAGS) $(CXXFLAGS) $(git_metadata)) $(1) -c -o $@ $(source_file)
+compile_cmd = $(CXX) $(strip $(SF_CXXFLAGS) $(git_metadata)) $(CPPFLAGS) $(CXXFLAGS) $(1) -c -o $@ $(source_file)
 
 misc.o: git_metadata := $(if $(GIT_SHA),-DGIT_SHA=$(GIT_SHA)) $(if $(GIT_DATE),-DGIT_DATE=$(GIT_DATE)) $(if $(GIT_DIFFINDEX),-DGIT_DIFFINDEX=$(GIT_DIFFINDEX))
 misc.o: compile_date := $(COMPILER_DATE)
@@ -1420,7 +1341,7 @@ endif
 
 ifeq ($(UNIVERSAL_BUILD),false)
   ifneq ($(UNIVERSAL_SLICE),true)
-    network_file = $(if $(filter -DNNUE_EMBEDDING_OFF -DNNUE_EMBEDDING_OFF=%,$(CPPFLAGS) $(CXXFLAGS)),,$(shell sed -n 's/^$(pound)define EvalFileDefaultName "\(nn-[0-9a-f]*\.nnue\)".*/\1/p' evaluate.h))
+    network_file = $(if $(filter -DNNUE_EMBEDDING_OFF -DNNUE_EMBEDDING_OFF=%,$(SF_CXXFLAGS) $(CPPFLAGS) $(CXXFLAGS)),,$(shell sed -n 's/^$(pound)define EvalFileDefaultName "\(nn-[0-9a-f]*\.nnue\)".*/\1/p' evaluate.h))
 network.o nnue/network.o: $$(wildcard $$(network_file))
   endif
 endif
@@ -1428,48 +1349,48 @@ endif
 clang-profile-use icx-profile-use: | $(patsubst %/,%,$(scratch_prefix))
 
 clang-profile-make:
-	$(MAKE) ARCH=$(ARCH) COMP=$(COMP) \
-	EXTRACXXFLAGS='-fprofile-generate ' \
-	EXTRALDFLAGS=' -fprofile-generate' \
+	$(MAKE) ARCH=$(ARCH) \
+	PGO_CXXFLAGS='-fprofile-generate' \
+	PGO_LDFLAGS='-fprofile-generate' \
 	all
 
 clang-profile-use:
 	$(XCRUN) $(LLVM_PROFDATA) merge -output="$(scratch_prefix)stockfish.profdata" *.profraw
-	$(MAKE) ARCH=$(ARCH) COMP=$(COMP) \
-	EXTRACXXFLAGS='-fprofile-use=$(scratch_prefix)stockfish.profdata' \
-	EXTRALDFLAGS='-fprofile-use ' \
+	$(MAKE) ARCH=$(ARCH) \
+	PGO_CXXFLAGS='-fprofile-use=$(scratch_prefix)stockfish.profdata' \
+	PGO_LDFLAGS='-fprofile-use' \
 	all
 
 gcc-profile-make:
 	@mkdir -p profdir
-	$(MAKE) ARCH=$(ARCH) COMP=$(COMP) \
-	EXTRACXXFLAGS='-fprofile-generate=profdir' \
-	EXTRACXXFLAGS+=$(EXTRAPROFILEFLAGS) \
-	EXTRALDFLAGS='-lgcov' \
+	$(MAKE) ARCH=$(ARCH) \
+	PGO_CXXFLAGS='-fprofile-generate=profdir' \
+	PGO_CXXFLAGS+=$(EXTRAPROFILEFLAGS) \
+	PGO_LDFLAGS='-lgcov' \
 	all
 
 gcc-profile-use:
-	$(MAKE) ARCH=$(ARCH) COMP=$(COMP) \
-	EXTRACXXFLAGS='-fprofile-use=profdir -fno-peel-loops -fno-tracer' \
-	EXTRACXXFLAGS+=$(EXTRAPROFILEFLAGS) \
-	EXTRALDFLAGS='-lgcov' \
+	$(MAKE) ARCH=$(ARCH) \
+	PGO_CXXFLAGS='-fprofile-use=profdir -fno-peel-loops -fno-tracer' \
+	PGO_CXXFLAGS+=$(EXTRAPROFILEFLAGS) \
+	PGO_LDFLAGS='-lgcov' \
 	all
 
 icx-profile-make:
-	$(MAKE) ARCH=$(ARCH) COMP=$(COMP) \
-	EXTRACXXFLAGS='-fprofile-instr-generate ' \
-	EXTRALDFLAGS=' -fprofile-instr-generate' \
+	$(MAKE) ARCH=$(ARCH) \
+	PGO_CXXFLAGS='-fprofile-instr-generate' \
+	PGO_LDFLAGS='-fprofile-instr-generate' \
 	all
 
 icx-profile-use:
 	$(XCRUN) $(LLVM_PROFDATA) merge -output="$(scratch_prefix)stockfish.profdata" *.profraw
-	$(MAKE) ARCH=$(ARCH) COMP=$(COMP) \
-	EXTRACXXFLAGS='-fprofile-instr-use=$(scratch_prefix)stockfish.profdata' \
-	EXTRALDFLAGS='-fprofile-use ' \
+	$(MAKE) ARCH=$(ARCH) \
+	PGO_CXXFLAGS='-fprofile-instr-use=$(scratch_prefix)stockfish.profdata' \
+	PGO_LDFLAGS='-fprofile-use' \
 	all
 
 ### ==========================================================================
-### Section 6. Universal binary driver
+### Section 7. Universal binary driver
 ### ==========================================================================
 #
 # Usage:
@@ -1485,18 +1406,18 @@ TRACKED_TOP := $(sort $(foreach f,$(SRCS) $(HEADERS) Makefile incbin,$(firstword
 UNIVERSAL_FINAL_FLAGS := -fno-exceptions -Os \
 			 -Wno-c++26-extensions -Wno-c23-extensions # suppress #embed warnings
 
-ifeq ($(TARGET_KERNEL),Darwin)
+ifeq ($(TARGET_OS),Darwin)
   UNIVERSAL_FINAL_FLAGS += $(mac_target_flags)
-else ifeq ($(TARGET_KERNEL),Linux)
-  UNIVERSAL_FINAL_FLAGS += -static-libstdc++ -static-libgcc $(filter -no-pie,$(LDFLAGS))
-  ifeq ($(COMP),ndk)
+else ifeq ($(TARGET_OS),Linux)
+  UNIVERSAL_FINAL_FLAGS += -static-libstdc++ -static-libgcc $(filter -no-pie,$(SF_LDFLAGS))
+  ifeq ($(target_ndk),yes)
     UNIVERSAL_FINAL_FLAGS += -static
-  else
+  else ifneq ($(target_android),yes)
     UNIVERSAL_FINAL_FLAGS += -lpthread
   endif
 else    # windows
   UNIVERSAL_FINAL_FLAGS += -Wl,--allow-multiple-definition -static
-  ifeq ($(COMP),clang)
+  ifeq ($(compiler_type),clang)
     UNIVERSAL_FINAL_FLAGS += -lpthread -fuse-ld=lld
   endif
 endif
@@ -1510,17 +1431,17 @@ arch-mangled    = _ZN$(shell printf %s '$(call arch-namespace,$(1))' | wc -c | t
 # (Mach-O section names are restricted to <=16 chars, hence this naming scheme)
 arch-mac-section = _i_$(subst -,_,$(patsubst x86-64,,$(patsubst x86-64-%,%,$(1))))
 
-ifeq ($(TARGET_KERNEL),Darwin)
+ifeq ($(TARGET_OS),Darwin)
   arch-ldflags = -Wl,-alias,_$(call arch-mangled,$(1)),_main
 # lld-link, used on Windows+clang, doesn't accept --defsym, so
 # we define main directly in main.cpp instead and delete it later.
-else ifeq ($(target_windows)+$(COMP),yes+clang)
+else ifeq ($(target_windows)+$(compiler_type),yes+clang)
   SLICE_MAIN_SHIM := -DUNIVERSAL_NEEDS_MAIN_SHIM
 else
   arch-ldflags = -Wl,--defsym=main=$(call arch-mangled,$(1))
 endif
 
-EMBED_DIR_SUPPORTED := $(shell echo 'int main(){}' | $(CXX) -x c++ --embed-dir=. -o /dev/null -c - 2>/dev/null && echo 1 || echo 0)
+EMBED_DIR_SUPPORTED := $(shell echo 'int main(){}' | $(CXX) $(CPPFLAGS) $(CXXFLAGS) -x c++ --embed-dir=. -o /dev/null -c - 2>/dev/null && echo 1 || echo 0)
 ifeq ($(EMBED_DIR_SUPPORTED),1)
   EMBED_DIR = --embed-dir=.
   ARCH_EMBED_DIR = --embed-dir=../..
@@ -1537,7 +1458,7 @@ arch-cxxflags   = $(ARCH_EMBED_DIR) -DStockfish=$(call arch-namespace,$(1)) -DUN
                   $(SLICE_MAIN_SHIM) -Wno-c++26-extensions -Wno-c23-extensions
 
 UOBJ_TGT ?= universal-object-pgo
-ifeq ($(COMP),clang)
+ifeq ($(compiler_type),clang)
 	OBJCOPY ?= $(or $(wildcard $(dir $(compiler_path))llvm-objcopy),llvm-objcopy)
 else
 	OBJCOPY ?= objcopy
@@ -1554,11 +1475,11 @@ $(NET_SENTINEL): evaluate.h | $(TEMP_DIR)
 	@cd "$(CURDIR)" && "$(SHELL)" ../scripts/net.sh $(EMBED_DIR_SUPPORTED)
 	@touch $@
 
-embed_cmd = $(CXX) -O2 -std=c++20 -Wno-c++26-extensions $(SLICE_DEF) $(mac_target_flags) $(EXTRACXXFLAGS) $(EMBED_DIR) -c $(UNIVERSAL_SRC_DIR)/nnue_embed.cpp -o $@
+embed_cmd = $(CXX) -O2 -std=c++20 -Wno-c++26-extensions $(SLICE_DEF) $(mac_target_flags) $(EMBED_DIR) $(CPPFLAGS) $(CXXFLAGS) -c $(UNIVERSAL_SRC_DIR)/nnue_embed.cpp -o $@
 $(NNUE_EMBED_OBJ): $(UNIVERSAL_SRC_DIR)/nnue_embed.cpp $(NET_SENTINEL) $$(call check_force,$$(call cmd_record,$$(embed_cmd))) | $(TEMP_DIR)
 	@$(call build_and_record,$(embed_cmd))
 
-entry_cmd = $(CXX) -O2 -std=c++20 $(mac_target_flags) $(EXTRACXXFLAGS) -c $(UNIVERSAL_ENTRY_SRC) -o $@
+entry_cmd = $(CXX) -O2 -std=c++20 $(mac_target_flags) $(CPPFLAGS) $(CXXFLAGS) -c $(UNIVERSAL_ENTRY_SRC) -o $@
 $(UNIVERSAL_ENTRY_OBJ): $(UNIVERSAL_ENTRY_SRC) $$(call check_force,$$(call cmd_record,$$(entry_cmd))) | $(TEMP_DIR)
 	@$(call build_and_record,$(entry_cmd))
 
@@ -1577,17 +1498,16 @@ $(TEMP_DIR)/%/.setup: Makefile $(SRCS) $(HEADERS) $$(if $$(missing_slice_links),
 # Per-arch stockfish.o
 .SECONDARY: $(patsubst %,$(TEMP_DIR)/%/.setup,$(UNIVERSAL_ARCHES))
 
-slice_cmd = ENV_CXXFLAGS=$(call shell_quote,$(ENV_CXXFLAGS) $(call arch-cxxflags,$*)) \
-	$(MAKE) -C "$(TEMP_DIR)/$*" $(UOBJ_TGT) \
-	    ARCH=$* CXX=$(call shell_quote,$(CXX)) COMP=$(COMP) UNIVERSAL_SLICE=true \
+slice_cmd = $(MAKE) -C "$(TEMP_DIR)/$*" $(UOBJ_TGT) \
+	    ARCH=$* CXX=$(call shell_quote,$(CXX)) UNIVERSAL_SLICE=true \
 	    NNUE_EMBED_OBJ=../nnue_embed.o \
+	    UNIVERSAL_SLICE_CXXFLAGS=$(call shell_quote,$(call arch-cxxflags,$*)) \
 	    UNIVERSAL_SLICE_LDFLAGS=$(call shell_quote,$(call arch-ldflags,$*))
-slice_inputs = $(MAKEOVERRIDES) \
-	$(call shell_quote,$(CPPFLAGS)) $(call shell_quote,$(EXTRACXXFLAGS)) \
-	$(call shell_quote,$(ENV_LDFLAGS)) $(call shell_quote,$(EXTRALDFLAGS)) \
-	$(call shell_quote,$(RUN_PREFIX))
+slice_inputs = $(MAKEOVERRIDES) $(compiler_type) \
+	$(call shell_quote,$(CPPFLAGS)) $(call shell_quote,$(CXXFLAGS)) \
+	$(call shell_quote,$(LDFLAGS)) $(call shell_quote,$(RUN_PREFIX))
 
-ifeq ($(TARGET_KERNEL),Darwin)
+ifeq ($(TARGET_OS),Darwin)
 # Rename the initializer section
   slice_postprocess = ld -r -rename_section __DATA __mod_init_func __DATA $(call arch-mac-section,$*) $@ -o $@.tmp && \
                       mv $@.tmp $@
@@ -1615,7 +1535,7 @@ else
 	$(slice_postprocess)
 endif
 
-universal_link_cmd = $(CXX) -o $@ $(UNIVERSAL_ENTRY_OBJ) $(NNUE_EMBED_OBJ) $(ARCH_OBJS) $(UNIVERSAL_FINAL_FLAGS) $(EXTRALDFLAGS)
+universal_link_cmd = $(CXX) -o $@ $(UNIVERSAL_ENTRY_OBJ) $(NNUE_EMBED_OBJ) $(ARCH_OBJS) $(UNIVERSAL_FINAL_FLAGS) $(LDFLAGS)
 $(UNIVERSAL_EXE): $(UNIVERSAL_ENTRY_OBJ) $(NNUE_EMBED_OBJ) $(ARCH_OBJS) $$(call check_force,$$(call cmd_record,$$(universal_link_cmd)))
 	@$(call build_and_record,$(universal_link_cmd)) && echo "Universal binary built: $@"
 

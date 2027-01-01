@@ -6,8 +6,7 @@ jobs:
     name: ${{ matrix.sanitizers.name }}
     runs-on: ${{ matrix.config.os }}
     env:
-      COMPCXX: ${{ matrix.config.compiler }}
-      COMP: ${{ matrix.config.comp }}
+      CXX: ${{ matrix.config.compiler }}
       CXXFLAGS: "-Werror"
     strategy:
       fail-fast: false
@@ -16,7 +15,6 @@ jobs:
           - name: Ubuntu 22.04 GCC 16
             os: ubuntu-22.04
             compiler: g++
-            comp: gcc
             shell: bash
         sanitizers:
           - name: Run with thread sanitizer
@@ -110,7 +108,7 @@ jobs:
         run: make net
 
       - name: Check compiler
-        run: $COMPCXX -v
+        run: $CXX -v
 
       - name: Test help target
         run: make help

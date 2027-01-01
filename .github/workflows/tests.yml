@@ -6,8 +6,7 @@ jobs:
     name: ${{ matrix.config.name }}
     runs-on: ${{ matrix.config.os }}
     env:
-      COMPCXX: ${{ matrix.config.compiler }}
-      COMP: ${{ matrix.config.comp }}
+      CXX: ${{ matrix.config.compiler }}
       CXXFLAGS: "-Werror"
     strategy:
       fail-fast: false
@@ -16,33 +15,30 @@ jobs:
           - name: Ubuntu 22.04 GCC 16
             os: ubuntu-22.04
             compiler: g++
-            comp: gcc
             run_32bit_tests: true
             run_64bit_tests: true
             shell: bash
           - name: Ubuntu 22.04 Clang
             os: ubuntu-22.04
             compiler: clang++
-            comp: clang
             run_32bit_tests: true
             run_64bit_tests: true
             shell: bash
           - name: Android NDK aarch64
             os: ubuntu-22.04
             compiler: aarch64-linux-android29-clang++
-            comp: ndk
+            android: true
             run_armv8_tests: true
             shell: bash
           - name: Android NDK arm
             os: ubuntu-22.04
             compiler: armv7a-linux-androideabi29-clang++
-            comp: ndk
+            android: true
             run_armv7_tests: true
             shell: bash
           - name: Linux GCC ppc64
             os: ubuntu-22.04
             compiler: g++
-            comp: gcc
             run_ppc64_tests: true
             base_image: "ppc64le/alpine:latest"
             platform: linux/ppc64le
@@ -50,7 +46,6 @@ jobs:
           - name: Linux GCC loongarch64
             os: ubuntu-22.04
             compiler: g++
-            comp: gcc
             run_loongarch64_tests: true
             base_image: "loongarch64/alpine:3.21"
             platform: linux/loong64
@@ -58,26 +53,22 @@ jobs:
           - name: macOS 15 Apple Clang
             os: macos-15-intel
             compiler: clang++
-            comp: clang
             run_64bit_tests: true
             shell: bash
           - name: macOS 15 Apple Clang M1
             os: macos-15
             compiler: clang++
-            comp: clang
             run_64bit_tests: false
             run_m1_tests: true
             shell: bash
           - name: macOS 15 GCC 11
             os: macos-15-intel
             compiler: g++-11
-            comp: gcc
             run_64bit_tests: true
             shell: bash
           - name: Windows 2022 Mingw-w64 GCC x86_64
             os: windows-2022
             compiler: g++
-            comp: mingw
             run_64bit_tests: true
             msys_sys: mingw64
             msys_env: x86_64-gcc
@@ -85,7 +76,6 @@ jobs:
           - name: Windows 2022 Mingw-w64 GCC i686
             os: windows-2022
             compiler: g++
-            comp: mingw
             run_32bit_tests: true
             msys_sys: mingw32
             msys_env: i686-gcc
@@ -93,7 +83,6 @@ jobs:
           - name: Windows 2022 Mingw-w64 Clang x86_64
             os: windows-2022
             compiler: clang++
-            comp: clang
             run_64bit_tests: true
             msys_sys: clang64
             msys_env: clang-x86_64-clang
@@ -101,7 +90,6 @@ jobs:
           - name: Windows 11 Mingw-w64 Clang arm64
             os: windows-11-arm
             compiler: clang++
-            comp: clang
             run_armv8_tests: true
             msys_sys: clangarm64
             msys_env: clang-aarch64-clang
@@ -130,18 +118,17 @@ jobs:
           platform: x86
 
       - name: Install NDK
-        if: runner.os == 'Linux'
+        if: matrix.config.android
         run: |
-          if [ $COMP == ndk ]; then
-            NDKV="30.0.16248370"
-            ANDROID_ROOT=/usr/local/lib/android
-            ANDROID_SDK_ROOT=$ANDROID_ROOT/sdk
-            SDKMANAGER=$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager
-            echo "y" | $SDKMANAGER "ndk;$NDKV"
-            ANDROID_NDK_ROOT=$ANDROID_SDK_ROOT/ndk/$NDKV
-            ANDROID_NDK_BIN=$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin
-            echo "ANDROID_NDK_BIN=$ANDROID_NDK_BIN" >> $GITHUB_ENV
-          fi
+          NDKV="30.0.16248370"
+          ANDROID_ROOT=/usr/local/lib/android
+          ANDROID_SDK_ROOT=$ANDROID_ROOT/sdk
+          SDKMANAGER=$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager
+          echo "y" | $SDKMANAGER "ndk;$NDKV"
+          ANDROID_NDK_ROOT=$ANDROID_SDK_ROOT/ndk/$NDKV
+          ANDROID_NDK_BIN=$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin
+          echo "$ANDROID_NDK_BIN" >> "$GITHUB_PATH"
+          echo "LDFLAGS=-static -Wno-unused-command-line-argument" >> "$GITHUB_ENV"
 
       - name: Set up QEMU
         if: matrix.config.base_image
@@ -195,10 +182,11 @@ jobs:
           install: mingw-w64-${{ matrix.config.msys_env }} make git expect
 
       - name: Update GCC
-        if: matrix.config.comp == 'mingw'
+        if: runner.os == 'Windows' && matrix.config.compiler == 'g++'
         run: |
           msys_env=${{ matrix.config.msys_env }}
           pacman --noconfirm -Sy mingw-w64-$msys_env mingw-w64-$msys_env-libs mingw-w64-${msys_env%-gcc}-zlib mingw-w64-${msys_env%-gcc}-mpc
+          test "$($CXX -dumpversion | cut -d. -f1)" -ge 16
 
       - name: Download the used network from the fishtest framework
         run: make net
@@ -213,15 +201,9 @@ jobs:
       - name: Check compiler
         run: |
           if [ -z "${{ matrix.config.base_image }}" ]; then
-            if [ $COMP == ndk ]; then
-              export PATH=${{ env.ANDROID_NDK_BIN }}:$PATH
-            fi
-            $COMPCXX -v
-            if [ "$COMP" = "mingw" ]; then
-              test "$($COMPCXX -dumpversion | cut -d. -f1)" -ge 16
-            fi
+            $CXX -v
           else
-            echo "$COMPCXX -v" > script.sh
+            echo "$CXX -v" > script.sh
             docker run --rm --platform ${{ matrix.config.platform }} -v ${{ github.workspace }}:/app sf_builder
           fi
 
@@ -317,7 +299,7 @@ jobs:
         if: matrix.config.run_m1_tests
         run: |
           make clean
-          env -u COMPCXX make -j$(nproc) ARCH=apple-silicon build COMP=gcc
+          env -u CXX make -j$(nproc) ARCH=apple-silicon build
           ../tests/signature.sh $benchref
 
       # armv8 tests
@@ -325,10 +307,6 @@ jobs:
       - name: Test armv8 build
         if: matrix.config.run_armv8_tests
         run: |
-          if [ $COMP == ndk ]; then
-            export PATH=${{ env.ANDROID_NDK_BIN }}:$PATH
-            export LDFLAGS="-static -Wno-unused-command-line-argument"
-          fi
           make clean
           make -j$(nproc) ARCH=armv8 build
           ../tests/signature.sh $benchref
@@ -336,10 +314,6 @@ jobs:
       - name: Test armv8-dotprod build
         if: matrix.config.run_armv8_tests
         run: |
-          if [ $COMP == ndk ]; then
-            export PATH=${{ env.ANDROID_NDK_BIN }}:$PATH
-            export LDFLAGS="-static -Wno-unused-command-line-argument"
-          fi
           make clean
           make -j$(nproc) ARCH=armv8-dotprod build
           ../tests/signature.sh $benchref
@@ -349,8 +323,6 @@ jobs:
       - name: Test armv7 build
         if: matrix.config.run_armv7_tests
         run: |
-          export PATH=${{ env.ANDROID_NDK_BIN }}:$PATH
-          export LDFLAGS="-static -Wno-unused-command-line-argument"
           make clean
           make -j$(nproc) ARCH=armv7 build
           ../tests/signature.sh $benchref
@@ -358,8 +330,6 @@ jobs:
       - name: Test armv7-neon build
         if: matrix.config.run_armv7_tests
         run: |
-          export PATH=${{ env.ANDROID_NDK_BIN }}:$PATH
-          export LDFLAGS="-static -Wno-unused-command-line-argument"
           make clean
           make -j$(nproc) ARCH=armv7-neon build
           ../tests/signature.sh $benchref

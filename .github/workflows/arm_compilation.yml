@@ -10,8 +10,7 @@ jobs:
     name: "Android build: ${{ matrix.config.name }} ${{ matrix.binaries }}"
     runs-on: ${{ matrix.config.os }}
     env:
-      COMPCXX: ${{ matrix.config.compiler }}
-      COMP: ${{ matrix.config.comp }}
+      CXX: ${{ matrix.config.compiler }}
       EMU: ${{ matrix.config.emu }}
       EXT: ${{ matrix.config.ext }}
       BINARY: ${{ matrix.binaries }}
@@ -37,16 +36,14 @@ jobs:
       - name: Install NDK
         if: runner.os == 'Linux'
         run: |
-          if [ $COMP == ndk ]; then
-            NDKV="30.0.16248370"
-            ANDROID_ROOT=/usr/local/lib/android
-            ANDROID_SDK_ROOT=$ANDROID_ROOT/sdk
-            SDKMANAGER=$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager
-            echo "y" | $SDKMANAGER "ndk;$NDKV"
-            ANDROID_NDK_ROOT=$ANDROID_SDK_ROOT/ndk/$NDKV
-            ANDROID_NDK_BIN=$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin
-            echo "ANDROID_NDK_BIN=$ANDROID_NDK_BIN" >> $GITHUB_ENV
-          fi
+          NDKV="30.0.16248370"
+          ANDROID_ROOT=/usr/local/lib/android
+          ANDROID_SDK_ROOT=$ANDROID_ROOT/sdk
+          SDKMANAGER=$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager
+          echo "y" | $SDKMANAGER "ndk;$NDKV"
+          ANDROID_NDK_ROOT=$ANDROID_SDK_ROOT/ndk/$NDKV
+          ANDROID_NDK_BIN=$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin
+          echo "$ANDROID_NDK_BIN" >> "$GITHUB_PATH"
 
       - name: Extract the bench number from the commit history
         run: |
@@ -59,11 +56,7 @@ jobs:
         run: make net
 
       - name: Check compiler
-        run: |
-          if [ $COMP == ndk ]; then
-            export PATH=${{ env.ANDROID_NDK_BIN }}:$PATH
-          fi
-          $COMPCXX -v
+        run: $CXX -v
 
       - name: Test help target
         run: make help
@@ -75,13 +68,10 @@ jobs:
 
       - name: Compile ${{ matrix.binaries }} build
         run: |
-          if [ $COMP == ndk ]; then
-            export PATH=${{ env.ANDROID_NDK_BIN }}:$PATH
-            export LDFLAGS="-static -Wno-unused-command-line-argument"
-          fi
+          export LDFLAGS="-static -Wno-unused-command-line-argument"
           make clean
-          make -j$(nproc) profile-build ARCH=$BINARY COMP=$COMP RUN_PREFIX=$EMU
-          make strip ARCH=$BINARY COMP=$COMP
+          make -j$(nproc) profile-build ARCH=$BINARY RUN_PREFIX=$EMU
+          make strip ARCH=$BINARY
           RUN_PREFIX=$EMU ../tests/signature.sh $benchref
           mv ./stockfish$EXT ../stockfish-android-$BINARY$EXT
 
